@@ -893,9 +893,9 @@ def _build_weekly_overview_message(proposal_id: int, week_start: str, items: lis
 
     header = f"📅 Next Week's Predicted Schedule (Week of {week_start})\n"
     if used_ai is True:
-        header += "✨ Powered by Gemini + your 6-week calendar history\n"
+        header += "✨ Powered by Gemini + your 3-week calendar history\n"
     elif used_ai is False:
-        header += "📊 Based on your 6-week calendar history & saved routines\n"
+        header += "📊 Based on your 3-week calendar history & saved routines\n"
 
     lines = [header]
     for (date_str, day_name) in sorted(by_day.keys()):
@@ -958,7 +958,7 @@ def _build_weekly_day_message(proposal_id: int, items: list[dict], day_idx: int)
 
 
 async def cmd_planweek(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Analyzing your past 6 weeks of calendar history & routines...")
+    await update.message.reply_text("Analyzing your past 3 weeks of calendar history & routines...")
     await send_weekly_plan_proposal(context.application, update.effective_chat.id)
 
 

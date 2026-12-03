@@ -152,7 +152,7 @@ def predict_weekly_plan(
 ) -> list[dict]:
     """
     Synthesize next week's proposed schedule (Mon-Sun) from:
-      - recurring_patterns mined from the past 6 weeks of Google Calendar
+      - recurring_patterns mined from the past 3 weeks of Google Calendar
       - unfinished_tasks (marked ❌ in the past week)
       - existing_next_week events (to avoid duplicates and time conflicts)
       - explicit_routines defined by the user
@@ -166,7 +166,7 @@ def predict_weekly_plan(
           "title": "Deep work",
           "start_time": "09:00" or None,
           "end_time": "11:00" or None,
-          "reason": "Every Mon/Wed (4/6 wks)",
+          "reason": "Every Mon/Wed (3/3 wks)",
           "selected": true
         }, ...
       ]
@@ -175,7 +175,7 @@ def predict_weekly_plan(
         "timezone": timezone,
         "target_week_dates": target_week_dates,
         "explicit_routines": explicit_routines,
-        "recurring_patterns_past_6_weeks": recurring_patterns[:40],
+        "recurring_patterns_past_3_weeks": recurring_patterns[:40],
         "unfinished_tasks_this_week": unfinished_tasks[:15],
         "already_scheduled_next_week": existing_next_week[:40],
     }
@@ -184,7 +184,7 @@ def predict_weekly_plan(
 
 Rules:
 1. Include all `explicit_routines` on their matching days unless an identical event is already in `already_scheduled_next_week`.
-2. Include strong recurring patterns from `recurring_patterns_past_6_weeks` (preferring routines with good completion rates).
+2. Include strong recurring patterns from `recurring_patterns_past_3_weeks` (preferring routines with good completion rates).
 3. For `unfinished_tasks_this_week`, suggest carrying over important unfinished tasks into open slots early next week (Mon-Wed) with reason "Carryover from last week", or suggest a natural next step if appropriate.
 4. NEVER duplicate an event that is already in `already_scheduled_next_week` on the same day.
 5. Avoid overlapping times with `already_scheduled_next_week` or other proposed events on the same day.

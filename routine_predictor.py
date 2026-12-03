@@ -1,5 +1,5 @@
 """
-routine_predictor.py — Mines 6 weeks of Google Calendar history + explicit routines
+routine_predictor.py — Mines 3 weeks of Google Calendar history + explicit routines
 to predict next week's Mon-Sun schedule and confirm it in Telegram.
 """
 
@@ -239,7 +239,7 @@ def _deterministic_fallback(
             "title":      p["title"],
             "start_time": p["start_time"],
             "end_time":   p["end_time"],
-            "reason":     f"Recurring ({p['occurrences']}x in 6 wks)",
+            "reason":     f"Recurring ({p['occurrences']}x in 3 wks)",
             "selected":   True,
         })
 
@@ -247,7 +247,7 @@ def _deterministic_fallback(
     return proposed
 
 
-def generate_weekly_proposal(timezone: str = "Asia/Tokyo", history_weeks: int = 6) -> dict:
+def generate_weekly_proposal(timezone: str = "Asia/Tokyo", history_weeks: int = 3) -> dict:
     """
     Main entry point: mines past calendar history + explicit routines, generates
     next week's Mon-Sun proposal (via Gemini if configured, else statistical fallback),
