@@ -12,6 +12,8 @@ Supported task formats:
   "Buy groceries tomorrow"              → tomorrow, all-day
 """
 
+from __future__ import annotations
+
 import os
 import re
 import base64
@@ -33,7 +35,10 @@ for _fname, _env_key in [
         with open(_fname, "w") as _f:
             _f.write(base64.b64decode(_val).decode())
 
-SCOPES     = ["https://www.googleapis.com/auth/calendar"]
+SCOPES = [
+    "https://www.googleapis.com/auth/calendar",
+    "https://www.googleapis.com/auth/gmail.readonly",
+]
 TOKEN_FILE = "token.json"
 CREDS_FILE = "credentials.json"
 
@@ -266,10 +271,18 @@ def parse_date_from_line(line: str, tz) -> tuple:
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
-def get_calendar_service():
+def get_google_credentials(scopes: list[str] | None = None):
+    """Load, refresh, or request Google OAuth credentials shared by Calendar and Gmail."""
+    target_scopes = scopes or SCOPES
     creds = None
     if os.path.exists(TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE, target_scopes)
+        # Check if existing token is missing newly added scopes (e.g. gmail.readonly)
+        if creds and creds.scopes:
+            missing = set(target_scopes) - set(creds.scopes)
+            if missing:
+                creds = None
+
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             try:
@@ -283,11 +296,24 @@ def get_calendar_service():
                 else:
                     raise e
         else:
-            flow  = InstalledAppFlow.from_client_secrets_file(CREDS_FILE, SCOPES)
+            # On Railway/headless servers, don't hang trying to open a local browser
+            if os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("PORT") and not os.environ.get("DISPLAY") and os.environ.get("GOOGLE_TOKEN_B64"):
+                raise Exception("REAUTH_NEEDED")
+            flow  = InstalledAppFlow.from_client_secrets_file(CREDS_FILE, target_scopes)
             creds = flow.run_local_server(port=0, prompt='consent', access_type='offline')
         with open(TOKEN_FILE, "w") as f:
             f.write(creds.to_json())
+    return creds
+
+
+def get_calendar_service():
+    creds = get_google_credentials(["https://www.googleapis.com/auth/calendar"])
     return build("calendar", "v3", credentials=creds)
+
+
+def get_gmail_service():
+    creds = get_google_credentials(SCOPES)
+    return build("gmail", "v1", credentials=creds)
 
 
 # ── Create tasks ──────────────────────────────────────────────────────────────
@@ -455,3 +481,163 @@ def delete_event_by_name(name: str, timezone: str = "Asia/Tokyo") -> str:
         return best_match.get("summary", "Untitled")
     
     return None
+
+
+# ── Range queries, structured creation & conflict checks ─────────────────────
+
+def strip_status_icons(summary: str) -> str:
+    """Remove bot status prefixes (🤖, ✅, ❌, 📧, 📝) from an event title."""
+    cleaned = summary or ""
+    for prefix in ("✅ ", "❌ ", "🤖 ", "📧 ", "📝 ", "✅", "❌", "🤖", "📧", "📝"):
+        cleaned = cleaned.replace(prefix, "")
+    return cleaned.strip()
+
+
+def get_events_in_range(start_dt: datetime, end_dt: datetime, timezone: str = "Asia/Tokyo") -> list:
+    """Fetch all expanded single events between start_dt and end_dt."""
+    service = get_calendar_service()
+    tz      = pytz.timezone(timezone)
+
+    if start_dt.tzinfo is None:
+        start_dt = tz.localize(start_dt)
+    if end_dt.tzinfo is None:
+        end_dt = tz.localize(end_dt)
+
+    events = []
+    page_token = None
+    while True:
+        result = service.events().list(
+            calendarId="primary",
+            timeMin=start_dt.isoformat(),
+            timeMax=end_dt.isoformat(),
+            singleEvents=True,
+            orderBy="startTime",
+            maxResults=250,
+            pageToken=page_token,
+        ).execute()
+        events.extend(result.get("items", []))
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+    return events
+
+
+def create_structured_event(
+    title: str,
+    date_str: str,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    description: str = "Added by Daily Planner Bot",
+    location: str | None = None,
+    timezone: str = "Asia/Tokyo",
+    prefix: str = "🤖 ",
+    color_id: str = "5",
+) -> tuple[str, str]:
+    """
+    Create a Google Calendar event from structured fields.
+    date_str: 'YYYY-MM-DD'
+    start_time / end_time: 'HH:MM' (24h) or None for all-day.
+    Returns (event_id, html_link).
+    """
+    service = get_calendar_service()
+    tz      = pytz.timezone(timezone)
+    base    = datetime.strptime(date_str, "%Y-%m-%d")
+
+    summary = prefix + title if prefix and not title.startswith(prefix) else title
+    event = {
+        "summary":     summary,
+        "description": description,
+        "colorId":     color_id,
+    }
+    if location:
+        event["location"] = location
+
+    if start_time:
+        st = datetime.strptime(start_time.strip(), "%H:%M")
+        start_dt = tz.localize(base.replace(hour=st.hour, minute=st.minute, second=0, microsecond=0))
+        if end_time:
+            et = datetime.strptime(end_time.strip(), "%H:%M")
+            end_dt = tz.localize(base.replace(hour=et.hour, minute=et.minute, second=0, microsecond=0))
+            if end_dt <= start_dt:
+                end_dt = start_dt + timedelta(hours=1)
+        else:
+            end_dt = start_dt + timedelta(hours=1)
+
+        event["start"] = {"dateTime": start_dt.isoformat(), "timeZone": timezone}
+        event["end"]   = {"dateTime": end_dt.isoformat(),   "timeZone": timezone}
+        event["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": 10}]}
+    else:
+        end_date_str = (base + timedelta(days=1)).strftime("%Y-%m-%d")
+        event["start"] = {"date": date_str}
+        event["end"]   = {"date": end_date_str}
+
+    result = service.events().insert(calendarId="primary", body=event).execute()
+    return result.get("id"), result.get("htmlLink", "")
+
+
+def find_conflicts(
+    date_str: str,
+    start_time: str | None,
+    end_time: str | None,
+    timezone: str = "Asia/Tokyo",
+) -> list[dict]:
+    """Return existing timed events that overlap the proposed slot on date_str."""
+    if not start_time:
+        return []
+    tz = pytz.timezone(timezone)
+    base = datetime.strptime(date_str, "%Y-%m-%d")
+    st = datetime.strptime(start_time.strip(), "%H:%M")
+    prop_start = tz.localize(base.replace(hour=st.hour, minute=st.minute, second=0, microsecond=0))
+    if end_time:
+        et = datetime.strptime(end_time.strip(), "%H:%M")
+        prop_end = tz.localize(base.replace(hour=et.hour, minute=et.minute, second=0, microsecond=0))
+        if prop_end <= prop_start:
+            prop_end = prop_start + timedelta(hours=1)
+    else:
+        prop_end = prop_start + timedelta(hours=1)
+
+    day_start = tz.localize(base.replace(hour=0, minute=0, second=0, microsecond=0))
+    day_end   = tz.localize(base.replace(hour=23, minute=59, second=59, microsecond=0))
+    events    = get_events_in_range(day_start, day_end, timezone)
+
+    conflicts = []
+    for e in events:
+        s = e.get("start", {})
+        en = e.get("end", {})
+        if "dateTime" not in s or "dateTime" not in en:
+            continue
+        ev_start = datetime.fromisoformat(s["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        ev_end   = datetime.fromisoformat(en["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        if ev_start < prop_end and ev_end > prop_start:
+            conflicts.append(e)
+    return conflicts
+
+
+def has_similar_event(
+    title: str,
+    date_str: str,
+    start_time: str | None = None,
+    timezone: str = "Asia/Tokyo",
+) -> bool:
+    """Check if a very similar event already exists on date_str (for deduplication)."""
+    tz   = pytz.timezone(timezone)
+    base = datetime.strptime(date_str, "%Y-%m-%d")
+    day_start = tz.localize(base.replace(hour=0, minute=0, second=0, microsecond=0))
+    day_end   = tz.localize(base.replace(hour=23, minute=59, second=59, microsecond=0))
+    events    = get_events_in_range(day_start, day_end, timezone)
+
+    norm_target = strip_status_icons(title).lower()
+    target_words = set(re.findall(r"[a-z0-9]+", norm_target))
+
+    for e in events:
+        ev_title = strip_status_icons(e.get("summary", "")).lower()
+        if not ev_title:
+            continue
+        if norm_target == ev_title or norm_target in ev_title or ev_title in norm_target:
+            return True
+        ev_words = set(re.findall(r"[a-z0-9]+", ev_title))
+        if target_words and ev_words:
+            overlap = len(target_words & ev_words) / max(len(target_words), len(ev_words))
+            if overlap >= 0.7:
+                return True
+    return False

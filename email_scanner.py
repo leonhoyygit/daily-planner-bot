@@ -1,0 +1,338 @@
+"""
+email_scanner.py — Daily Gmail scanner that extracts concrete events via Gemini 2.5 Flash.
+
+Behavior:
+  - Queries recent emails (newer_than:1d -category:promotions -category:social).
+  - Skips already-processed message IDs (tracked in db.py).
+  - Applies a fast local pre-filter so newsletters/noise spend 0 Gemini tokens.
+  - High confidence (>= 0.85): Auto-adds to Google Calendar with 📧 prefix & returns info for a Telegram Undo alert.
+  - Medium confidence (0.55 - 0.84): Saves proposal & returns info for a Telegram Confirm card.
+  - Low confidence (< 0.55) or duplicate: Silently marks processed.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import logging
+import re
+from datetime import datetime
+
+import ai_client
+import db
+from google_calendar import (
+    create_structured_event,
+    delete_event,
+    find_conflicts,
+    get_gmail_service,
+    has_similar_event,
+    strip_status_icons,
+)
+
+logger = logging.getLogger(__name__)
+
+AUTO_ADD_THRESHOLD = 0.85
+CONFIRM_THRESHOLD  = 0.55
+
+GMAIL_QUERY = "newer_than:1d -category:promotions -category:social"
+
+STRONG_EVENT_KEYWORDS = re.compile(
+    r"\b("
+    r"flight|itinerary|boarding pass|hotel|check-in|reservation|booking confirmed|"
+    r"appointment|dentist|doctor|clinic|calendar invite|invitation:|"
+    r"zoom\.us|meet\.google\.com|teams\.microsoft\.com|webinar|interview|rsvp|"
+    r"e-ticket|concert|eventbrite|luma|lu\.ma"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SOFT_EVENT_KEYWORDS = re.compile(
+    r"\b("
+    r"meeting|call|sync|catch up|dinner|lunch|coffee|breakfast|session|"
+    r"schedule|scheduled|deadline|due date|reminder|class|workshop|demo|"
+    r"conference|flight|booking|ticket|event|confirm"
+    r")\b",
+    re.IGNORECASE,
+)
+
+DATE_OR_TIME_PATTERN = re.compile(
+    r"(\b\d{1,2}:\d{2}\s*(?:am|pm)?\b|\b\d{1,2}\s*(?:am|pm)\b|"
+    r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b|"
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b|"
+    r"\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)",
+    re.IGNORECASE,
+)
+
+
+def _decode_b64url(data: str) -> str:
+    if not data:
+        return ""
+    padded = data + "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8", errors="replace")
+
+
+def _strip_html(raw_html: str) -> str:
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</p>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def extract_email_content(payload: dict) -> tuple[str, bool]:
+    """
+    Recursively extract clean body text from a Gmail message payload.
+    Returns (body_text, has_ics_attachment).
+    """
+    plain_parts = []
+    html_parts  = []
+    has_ics     = False
+
+    def _walk(part: dict):
+        nonlocal has_ics
+        mime = (part.get("mimeType") or "").lower()
+        filename = (part.get("filename") or "").lower()
+
+        if mime == "text/calendar" or filename.endswith(".ics"):
+            has_ics = True
+
+        body_data = part.get("body", {}).get("data")
+        if body_data:
+            if mime == "text/plain":
+                plain_parts.append(_decode_b64url(body_data))
+            elif mime == "text/html":
+                html_parts.append(_decode_b64url(body_data))
+
+        for sub in part.get("parts", []) or []:
+            _walk(sub)
+
+    _walk(payload or {})
+
+    if plain_parts:
+        text = "\n".join(plain_parts).strip()
+    elif html_parts:
+        text = _strip_html("\n".join(html_parts))
+    else:
+        text = ""
+
+    return text[:4500], has_ics
+
+
+def looks_like_event_email(subject: str, body: str, has_ics: bool = False) -> bool:
+    """Fast local pre-filter so non-event emails never consume Gemini tokens."""
+    if has_ics:
+        return True
+    combined = f"{subject}\n{body[:2000]}"
+    if STRONG_EVENT_KEYWORDS.search(combined):
+        return True
+    if SOFT_EVENT_KEYWORDS.search(combined) and DATE_OR_TIME_PATTERN.search(combined):
+        return True
+    return False
+
+
+def _valid_iso_date(date_str: str | None) -> bool:
+    if not date_str:
+        return False
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_hhmm(time_str: str | None) -> str | None:
+    if not time_str:
+        return None
+    m = re.match(r"^(\d{1,2}):(\d{2})$", time_str.strip())
+    if not m:
+        return None
+    h, mn = int(m.group(1)), int(m.group(2))
+    if 0 <= h <= 23 and 0 <= mn <= 59:
+        return f"{h:02d}:{mn:02d}"
+    return None
+
+
+def scan_recent_emails(timezone: str = "Asia/Tokyo", max_messages: int = 25) -> dict:
+    """
+    Scan recent Gmail messages and classify/add calendar events.
+
+    Returns:
+      {
+        "scanned": int,
+        "skipped_prefilter": int,
+        "auto_added": [
+          {"event_id", "title", "date", "start_time", "end_time", "location", "sender", "subject", "conflicts"}
+        ],
+        "needs_confirm": [
+          {"proposal_id", "title", "date", "start_time", "end_time", "location", "sender", "subject", "confidence", "conflicts"}
+        ],
+      }
+    """
+    if not ai_client.is_ai_configured():
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    service = get_gmail_service()
+    res = service.users().messages().list(
+        userId="me",
+        q=GMAIL_QUERY,
+        maxResults=max_messages,
+    ).execute()
+
+    messages = res.get("messages", []) or []
+    scanned = 0
+    skipped_prefilter = 0
+    auto_added = []
+    needs_confirm = []
+
+    for msg_meta in messages:
+        msg_id = msg_meta["id"]
+        if db.is_email_processed(msg_id):
+            continue
+
+        msg = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+        payload = msg.get("payload", {})
+        headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+
+        subject = headers.get("subject", "(No Subject)")
+        sender  = headers.get("from", "Unknown Sender")
+        date_hdr = headers.get("date", "")
+        body_text, has_ics = extract_email_content(payload)
+        if not body_text:
+            body_text = msg.get("snippet", "")
+
+        scanned += 1
+
+        if not looks_like_event_email(subject, body_text, has_ics):
+            db.mark_email_processed(msg_id, "filtered_out", subject=subject)
+            skipped_prefilter += 1
+            continue
+
+        extracted = ai_client.extract_event_from_email(
+            subject=subject,
+            sender=sender,
+            received_date=date_hdr,
+            body_text=body_text,
+            timezone=timezone,
+        )
+
+        if not extracted.get("has_event") or not _valid_iso_date(extracted.get("date")):
+            db.mark_email_processed(msg_id, "ignored", subject=subject)
+            continue
+
+        confidence = float(extracted.get("confidence", 0.0))
+        if confidence < CONFIRM_THRESHOLD:
+            db.mark_email_processed(msg_id, "ignored", subject=subject)
+            continue
+
+        title      = extracted["title"]
+        date_str   = extracted["date"]
+        start_time = _valid_hhmm(extracted.get("start_time"))
+        end_time   = _valid_hhmm(extracted.get("end_time"))
+        location   = extracted.get("location")
+        notes      = extracted.get("notes")
+
+        # Deduplicate against existing calendar events on that day
+        if has_similar_event(title, date_str, start_time, timezone):
+            db.mark_email_processed(msg_id, "duplicate", subject=subject)
+            continue
+
+        conflicts_raw = find_conflicts(date_str, start_time, end_time, timezone)
+        conflict_names = [strip_status_icons(c.get("summary", "Busy")) for c in conflicts_raw]
+
+        desc_lines = [f"Added from Gmail by Daily Planner Bot", f"From: {sender}", f"Subject: {subject}"]
+        if notes:
+            desc_lines.append(f"Notes: {notes}")
+        description = "\n".join(desc_lines)
+
+        if confidence >= AUTO_ADD_THRESHOLD:
+            event_id, html_link = create_structured_event(
+                title=title,
+                date_str=date_str,
+                start_time=start_time,
+                end_time=end_time,
+                description=description,
+                location=location,
+                timezone=timezone,
+                prefix="📧 ",
+                color_id="7",
+            )
+            db.mark_email_processed(msg_id, "auto_added", calendar_event_id=event_id, subject=subject)
+            auto_added.append({
+                "event_id":   event_id,
+                "html_link":  html_link,
+                "title":      title,
+                "date":       date_str,
+                "start_time": start_time,
+                "end_time":   end_time,
+                "location":   location,
+                "sender":     sender,
+                "subject":    subject,
+                "conflicts":  conflict_names,
+            })
+        else:
+            event_payload = {
+                "title":       title,
+                "date":        date_str,
+                "start_time":  start_time,
+                "end_time":    end_time,
+                "location":    location,
+                "description": description,
+                "sender":      sender,
+                "subject":     subject,
+                "confidence":  confidence,
+            }
+            proposal_id = db.save_email_proposal(msg_id, event_payload)
+            db.mark_email_processed(msg_id, "pending", subject=subject)
+            needs_confirm.append({
+                "proposal_id": proposal_id,
+                **event_payload,
+                "conflicts":   conflict_names,
+            })
+
+    return {
+        "scanned":           scanned,
+        "skipped_prefilter": skipped_prefilter,
+        "auto_added":        auto_added,
+        "needs_confirm":     needs_confirm,
+    }
+
+
+def approve_email_proposal(proposal_id: int, timezone: str = "Asia/Tokyo") -> dict | None:
+    """Confirm a medium-confidence email proposal and insert it into Google Calendar."""
+    prop = db.get_email_proposal(proposal_id)
+    if not prop or prop["status"] != "pending":
+        return None
+
+    ev = prop["event"]
+    event_id, html_link = create_structured_event(
+        title=ev["title"],
+        date_str=ev["date"],
+        start_time=ev.get("start_time"),
+        end_time=ev.get("end_time"),
+        description=ev.get("description", "Added from Gmail by Daily Planner Bot"),
+        location=ev.get("location"),
+        timezone=timezone,
+        prefix="📧 ",
+        color_id="7",
+    )
+    db.update_email_proposal_status(proposal_id, "approved")
+    db.mark_email_processed(prop["message_id"], "approved", calendar_event_id=event_id, subject=ev.get("subject"))
+    return {**ev, "event_id": event_id, "html_link": html_link}
+
+
+def ignore_email_proposal(proposal_id: int) -> bool:
+    prop = db.get_email_proposal(proposal_id)
+    if not prop or prop["status"] != "pending":
+        return False
+    db.update_email_proposal_status(proposal_id, "ignored")
+    db.mark_email_processed(prop["message_id"], "ignored")
+    return True
+
+
+def undo_auto_added_event(event_id: str):
+    """Delete an auto-added email event from Google Calendar and record undo in DB."""
+    delete_event(event_id)
+    db.update_email_status_by_event_id(event_id, "undone")

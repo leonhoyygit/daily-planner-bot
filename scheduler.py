@@ -11,26 +11,19 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
     tz        = pytz.timezone(timezone)
     scheduler = AsyncIOScheduler(timezone=tz)
 
+    async def daily_email_scan():
+        from bot import run_email_scan_and_notify
+        await run_email_scan_and_notify(app, chat_id, silent_if_empty=True)
+        logger.info("Daily Gmail scan completed.")
+
     async def morning_prompt():
-        from bot import NAME
-        await app.bot.send_message(
-            chat_id,
-            "Good morning, " + NAME + "! What do you want to achieve today?\n\n"
-            "Send me your tasks, one per line.\n"
-            "You can add a time and/or a date:\n\n"
-            "9am - Team standup\n"
-            "11:30am - Review proposal\n"
-            "3pm tomorrow - Dentist\n"
-            "Friday 2pm - Team dinner\n"
-            "Go for a walk\n\n"
-            "Tasks without a time are added as all-day events for today (or the date you mention).",
-        )
-        app.bot_data["waiting_for_tasks"] = True
-        logger.info("Morning prompt sent.")
+        from bot import send_morning_digest
+        await send_morning_digest(app, chat_id)
+        logger.info("Morning digest sent.")
 
     async def evening_review():
-        from bot import send_evening_review, send_habit_checkin
-        tz_local = pytz.timezone(timezone)
+        from bot import send_evening_review, send_habit_checkin, get_timezone
+        tz_local = pytz.timezone(get_timezone())
         date     = datetime.now(tz_local).strftime("%Y-%m-%d")
         await send_evening_review(app, chat_id)
         await send_habit_checkin(app, chat_id, date)
@@ -41,15 +34,26 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
         await send_weekly_habit_summary(app, chat_id)
         logger.info("Weekly habit summary sent.")
 
+    async def weekly_plan_proposal():
+        from bot import send_weekly_plan_proposal
+        await send_weekly_plan_proposal(app, chat_id)
+        logger.info("Weekly plan proposal sent.")
+
     async def month_end_check():
         from bot import send_month_end_rewards
         await send_month_end_rewards(app, chat_id)
         logger.info("Month-end reward check sent.")
 
-    scheduler.add_job(morning_prompt,  CronTrigger(hour=8,  minute=30, timezone=tz), id="morning")
-    scheduler.add_job(evening_review,  CronTrigger(hour=21, minute=0,  timezone=tz), id="evening")
-    scheduler.add_job(weekly_summary,  CronTrigger(day_of_week="sun", hour=20, minute=0, timezone=tz), id="weekly")
-    scheduler.add_job(month_end_check, CronTrigger(day=1, hour=9, minute=0, timezone=tz), id="month_end")
+    scheduler.add_job(daily_email_scan,     CronTrigger(hour=8,  minute=15, timezone=tz), id="daily_email")
+    scheduler.add_job(morning_prompt,       CronTrigger(hour=8,  minute=30, timezone=tz), id="morning")
+    scheduler.add_job(evening_review,       CronTrigger(hour=21, minute=0,  timezone=tz), id="evening")
+    scheduler.add_job(weekly_summary,       CronTrigger(day_of_week="sun", hour=20, minute=0,  timezone=tz), id="weekly")
+    scheduler.add_job(weekly_plan_proposal, CronTrigger(day_of_week="sun", hour=20, minute=30, timezone=tz), id="weekly_plan")
+    scheduler.add_job(month_end_check,      CronTrigger(day=1, hour=9, minute=0, timezone=tz), id="month_end")
 
     scheduler.start()
-    logger.info("Scheduler started (" + timezone + "): morning 8:30am, evening 9pm, weekly Sun 8pm")
+    logger.info(
+        "Scheduler started (" + timezone + "): "
+        "email 8:15am, morning 8:30am, evening 9pm, weekly habits Sun 8pm, weekly plan Sun 8:30pm"
+    )
+    return scheduler

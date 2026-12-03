@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import json
 import os
@@ -14,7 +16,8 @@ from google_calendar import (
     create_tasks, get_todays_tasks, mark_task_complete,
     mark_task_incomplete,
     resolve_timezone, TIMEZONE_DISPLAY, delete_event,
-    delete_event_by_name,
+    delete_event_by_name, strip_status_icons,
+    parse_time_range, parse_single_time,
 )
 from scheduler import setup_scheduler
 from storage import save_tasks, load_tasks, update_task_status
@@ -23,6 +26,18 @@ from habit_tracker import (
     mark_habit, get_habits_for_date,
     get_streak, streak_emoji,
     get_weekly_summary, get_monthly_progress, check_month_complete,
+)
+import db
+from routine_predictor import (
+    WEEKDAYS,
+    generate_weekly_proposal,
+    commit_weekly_proposal,
+)
+from email_scanner import (
+    scan_recent_emails,
+    approve_email_proposal,
+    ignore_email_proposal,
+    undo_auto_added_event,
 )
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -46,8 +61,9 @@ else:
     TIMEZONE       = os.environ.get("TIMEZONE", "Asia/Tokyo")
     NAME           = os.environ.get("NAME", "friend")
 
-# Active timezone — can be changed at runtime with /settimezone
-_active_timezone = TIMEZONE
+# Active timezone — persisted in SQLite, can be changed at runtime with /settimezone
+db.init_db()
+_active_timezone = db.get_setting("timezone", TIMEZONE) or TIMEZONE
 
 
 def get_timezone() -> str:
@@ -59,9 +75,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     tz_display = TIMEZONE_DISPLAY.get(get_timezone(), get_timezone())
     await update.message.reply_text(
         "Hi " + NAME + "! I'm your personal productivity assistant.\n\n"
-        "TASK COMMANDS\n"
-        "/plan          - Set today's tasks\n"
-        "/review        - Evening task check-in\n\n"
+        "TASK & WEEKLY PLANNING\n"
+        "/plan          - Add today's tasks\n"
+        "/planweek      - Predict & confirm next week's schedule\n"
+        "/review        - Evening task check-in\n"
+        "/delete        - Delete a calendar event\n\n"
+        "ROUTINES & EMAIL SYNC\n"
+        "/routines      - View saved weekly routines\n"
+        "/addroutine    - Add a recurring routine anchor\n"
+        "/removeroutine - Remove a routine by ID\n"
+        "/checkmail     - Scan Gmail for new events now\n\n"
         "HABIT COMMANDS\n"
         "/addhabit      - Add a recurring habit\n"
         "/setreward     - Set a monthly reward\n"
@@ -126,6 +149,7 @@ async def cmd_settimezone(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     _active_timezone = resolved
+    db.set_setting("timezone", resolved)
     tz         = pytz.timezone(resolved)
     now        = datetime.now(tz).strftime("%I:%M %p, %A %d %b %Y")
     tz_display = TIMEZONE_DISPLAY.get(resolved, resolved)
@@ -712,6 +736,421 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg += "\n\nPerfect habit day, " + NAME + "! 🔥" if all(h["done"] is True for h in habits) else "\n\nEvery day counts, " + NAME + ". See you tomorrow!"
         await query.edit_message_text(msg)
 
+    # ── Weekly plan confirmation callbacks ────────────────────────────────────
+    elif query.data.startswith("wk_approve_"):
+        proposal_id = int(query.data.replace("wk_approve_", ""))
+        proposal = db.get_weekly_proposal(proposal_id)
+        if not proposal or proposal["status"] != "pending":
+            await query.edit_message_text("This weekly plan has already been processed or expired.")
+            return
+
+        selected_count = sum(1 for item in proposal["items"] if item.get("selected", True))
+        if selected_count == 0:
+            db.update_weekly_proposal_status(proposal_id, "cancelled")
+            await query.edit_message_text("No items were selected — nothing added to Google Calendar.")
+            return
+
+        await query.edit_message_text(f"Adding {selected_count} events to Google Calendar...")
+        try:
+            created = commit_weekly_proposal(proposal_id, get_timezone())
+            await query.edit_message_text(
+                f"✅ All set, {NAME}! Added {len(created)} events for the week of {proposal['week_start']}.\n\n"
+                "Your mornings are ready — just send a message anytime if you want to add extras!"
+            )
+        except Exception as e:
+            logger.error("Failed to commit weekly proposal: %s", e)
+            await query.edit_message_text(f"Failed to add weekly events to Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("wk_cancel_"):
+        proposal_id = int(query.data.replace("wk_cancel_", ""))
+        db.update_weekly_proposal_status(proposal_id, "cancelled")
+        await query.edit_message_text("Skipped next week's predicted schedule. Run /planweek anytime if you change your mind!")
+
+    elif query.data.startswith("wk_overview_"):
+        proposal_id = int(query.data.replace("wk_overview_", ""))
+        proposal = db.get_weekly_proposal(proposal_id)
+        if not proposal or proposal["status"] != "pending":
+            await query.edit_message_text("This weekly plan is no longer active.")
+            return
+        text, markup = _build_weekly_overview_message(proposal_id, proposal["week_start"], proposal["items"])
+        await query.edit_message_text(text, reply_markup=markup)
+
+    elif query.data.startswith("wk_day_"):
+        parts = query.data.split("_")
+        proposal_id = int(parts[2])
+        day_idx     = int(parts[3])
+        proposal = db.get_weekly_proposal(proposal_id)
+        if not proposal or proposal["status"] != "pending":
+            await query.edit_message_text("This weekly plan is no longer active.")
+            return
+        text, markup = _build_weekly_day_message(proposal_id, proposal["items"], day_idx)
+        await query.edit_message_text(text, reply_markup=markup)
+
+    elif query.data.startswith("wk_toggle_"):
+        parts = query.data.split("_")
+        proposal_id = int(parts[2])
+        day_idx     = int(parts[3])
+        item_idx    = int(parts[4])
+        proposal = db.get_weekly_proposal(proposal_id)
+        if not proposal or proposal["status"] != "pending":
+            await query.edit_message_text("This weekly plan is no longer active.")
+            return
+        items = proposal["items"]
+        if 0 <= item_idx < len(items):
+            items[item_idx]["selected"] = not items[item_idx].get("selected", True)
+            db.update_weekly_proposal_items(proposal_id, items)
+        text, markup = _build_weekly_day_message(proposal_id, items, day_idx)
+        await query.edit_message_text(text, reply_markup=markup)
+
+    # ── Gmail event callbacks ─────────────────────────────────────────────────
+    elif query.data.startswith("mail_undo_"):
+        event_id = query.data.replace("mail_undo_", "")
+        try:
+            undo_auto_added_event(event_id)
+            await query.edit_message_text("↩️ Undone — removed that email event from Google Calendar.")
+        except Exception as e:
+            logger.error("Failed to undo email event: %s", e)
+            await query.edit_message_text(f"Couldn't delete event from Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("mail_add_"):
+        proposal_id = int(query.data.replace("mail_add_", ""))
+        try:
+            added = approve_email_proposal(proposal_id, get_timezone())
+            if not added:
+                await query.edit_message_text("This email event was already handled.")
+                return
+            time_str = _format_time_slot(added.get("start_time"), added.get("end_time"))
+            await query.edit_message_text(
+                f"✅ Added to Google Calendar:\n"
+                f"📧 {added['title']}\n"
+                f"📅 {added['date']} ({time_str})"
+            )
+        except Exception as e:
+            logger.error("Failed to approve email proposal: %s", e)
+            await query.edit_message_text(f"Failed to add email event to Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("mail_ignore_"):
+        proposal_id = int(query.data.replace("mail_ignore_", ""))
+        ignore_email_proposal(proposal_id)
+        await query.edit_message_text("❌ Ignored — email event will not be added.")
+
+
+# ── Morning Digest ────────────────────────────────────────────────────────────
+
+async def send_morning_digest(app, chat_id: int):
+    """Send today's pre-planned schedule at 8:30 AM instead of starting from a blank slate."""
+    tz = pytz.timezone(get_timezone())
+    today_label = datetime.now(tz).strftime("%A, %d %b")
+
+    try:
+        events = get_todays_tasks(get_timezone())
+    except Exception as e:
+        logger.error("Morning digest calendar fetch failed: %s", e)
+        events = []
+
+    if events:
+        lines = [f"Good morning, {NAME}! Here's your schedule for {today_label} ({len(events)} events):\n"]
+        for ev in events:
+            title = strip_status_icons(ev.get("summary", "Untitled"))
+            start = ev.get("start", {})
+            end   = ev.get("end", {})
+            if "dateTime" in start:
+                s_dt = datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+                e_dt = datetime.fromisoformat(end["dateTime"].replace("Z", "+00:00")).astimezone(tz) if "dateTime" in end else None
+                t_label = s_dt.strftime("%H:%M") + (f"-{e_dt.strftime('%H:%M')}" if e_dt else "")
+                lines.append(f"• {t_label} — {title}")
+            else:
+                lines.append(f"• All day — {title}")
+        lines.append("\nReply only if you want to add more tasks today! 💪")
+        await app.bot.send_message(chat_id, "\n".join(lines))
+    else:
+        await app.bot.send_message(
+            chat_id,
+            "Good morning, " + NAME + "! What do you want to achieve today?\n\n"
+            "Send me your tasks, one per line.\n"
+            "Tip: Use /planweek to auto-predict your weekly routine so you don't have to type it every day!",
+        )
+    app.bot_data["waiting_for_tasks"] = True
+
+
+# ── Weekly Routine Prediction (/planweek) ─────────────────────────────────────
+
+def _format_time_slot(start_time: str | None, end_time: str | None) -> str:
+    if start_time and end_time:
+        return f"{start_time}-{end_time}"
+    if start_time:
+        return start_time
+    return "All day"
+
+
+def _build_weekly_overview_message(proposal_id: int, week_start: str, items: list[dict], used_ai: bool | None = None):
+    selected_count = sum(1 for item in items if item.get("selected", True))
+    by_day = {}
+    for item in items:
+        by_day.setdefault((item["date"], item["day"]), []).append(item)
+
+    header = f"📅 Next Week's Predicted Schedule (Week of {week_start})\n"
+    if used_ai is True:
+        header += "✨ Powered by Gemini + your 6-week calendar history\n"
+    elif used_ai is False:
+        header += "📊 Based on your 6-week calendar history & saved routines\n"
+
+    lines = [header]
+    for (date_str, day_name) in sorted(by_day.keys()):
+        lines.append(f"{day_name} ({date_str}):")
+        for item in by_day[(date_str, day_name)]:
+            mark = "✅" if item.get("selected", True) else "⬜"
+            t = _format_time_slot(item.get("start_time"), item.get("end_time"))
+            reason = f" [{item['reason']}]" if item.get("reason") else ""
+            lines.append(f"  {mark} {t} — {item['title']}{reason}")
+        lines.append("")
+
+    text = "\n".join(lines).strip()
+    if len(text) > 3900:
+        text = text[:3850] + "\n...\n(Use 'Review Day-by-Day' to view all items)"
+
+    keyboard = [
+        [InlineKeyboardButton(f"✅ Approve All ({selected_count} events)", callback_data=f"wk_approve_{proposal_id}")],
+        [InlineKeyboardButton("✏️ Review Day-by-Day", callback_data=f"wk_day_{proposal_id}_0")],
+        [InlineKeyboardButton("❌ Skip This Week", callback_data=f"wk_cancel_{proposal_id}")],
+    ]
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+def _build_weekly_day_message(proposal_id: int, items: list[dict], day_idx: int):
+    # Collect unique (date, day) buckets in chronological order
+    days = sorted({(item["date"], item["day"]) for item in items})
+    if not days:
+        return "No items in this proposal.", InlineKeyboardMarkup([])
+
+    day_idx = max(0, min(day_idx, len(days) - 1))
+    date_str, day_name = days[day_idx]
+
+    keyboard = []
+    for i, item in enumerate(items):
+        if item["date"] != date_str:
+            continue
+        mark = "✅" if item.get("selected", True) else "⬜"
+        t = _format_time_slot(item.get("start_time"), item.get("end_time"))
+        label = f"{mark} {t} {item['title']}"[:60]
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"wk_toggle_{proposal_id}_{day_idx}_{i}")])
+
+    nav_row = []
+    if day_idx > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev Day", callback_data=f"wk_day_{proposal_id}_{day_idx - 1}"))
+    nav_row.append(InlineKeyboardButton("📋 Overview", callback_data=f"wk_overview_{proposal_id}"))
+    if day_idx < len(days) - 1:
+        nav_row.append(InlineKeyboardButton("Next Day ➡️", callback_data=f"wk_day_{proposal_id}_{day_idx + 1}"))
+    keyboard.append(nav_row)
+
+    selected_count = sum(1 for item in items if item.get("selected", True))
+    keyboard.append([
+        InlineKeyboardButton(f"💾 Confirm Selected ({selected_count})", callback_data=f"wk_approve_{proposal_id}")
+    ])
+
+    text = (
+        f"✏️ Review Day {day_idx + 1}/{len(days)} — {day_name} ({date_str})\n\n"
+        "Tap any event to toggle keep (✅) or skip (⬜):"
+    )
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+async def cmd_planweek(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Analyzing your past 6 weeks of calendar history & routines...")
+    await send_weekly_plan_proposal(context.application, update.effective_chat.id)
+
+
+async def send_weekly_plan_proposal(app, chat_id: int):
+    try:
+        result = generate_weekly_proposal(get_timezone())
+    except Exception as e:
+        logger.error("Weekly plan generation failed: %s", e)
+        if "REAUTH_NEEDED" in str(e):
+            await app.bot.send_message(
+                chat_id,
+                "🚨 **Google Auth Refresh Needed**\n\n"
+                "Please run the bot locally once to re-authenticate with Calendar + Gmail scopes, "
+                "then update `GOOGLE_TOKEN_B64` on Railway.",
+                parse_mode="Markdown",
+            )
+        else:
+            await app.bot.send_message(chat_id, f"Couldn't generate next week's plan right now.\nError: {e}")
+        return
+
+    items = result["items"]
+    if not items:
+        await app.bot.send_message(
+            chat_id,
+            f"Hi {NAME}! I didn't find enough recurring calendar events or saved routines yet to predict next week.\n\n"
+            "You can add anchor routines anytime with:\n"
+            "/addroutine weekday 9am-11am - Deep work",
+        )
+        return
+
+    text, markup = _build_weekly_overview_message(
+        result["proposal_id"], result["week_start"], items, used_ai=result["used_ai"]
+    )
+    await app.bot.send_message(chat_id, text, reply_markup=markup)
+
+
+# ── Gmail Event Scanner (/checkmail) ──────────────────────────────────────────
+
+async def cmd_checkmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Scanning your recent Gmail messages for events...")
+    await run_email_scan_and_notify(context.application, update.effective_chat.id, silent_if_empty=False)
+
+
+async def run_email_scan_and_notify(app, chat_id: int, silent_if_empty: bool = True):
+    try:
+        report = scan_recent_emails(get_timezone())
+    except Exception as e:
+        logger.error("Gmail scan failed: %s", e)
+        if "REAUTH_NEEDED" in str(e):
+            await app.bot.send_message(
+                chat_id,
+                "🚨 **Gmail Access Needs One-Time Authorization**\n\n"
+                "1️⃣ Enable **Gmail API** in your Google Cloud Console project.\n"
+                "2️⃣ Run the bot locally on your Mac once to approve the `gmail.readonly` scope.\n"
+                "3️⃣ Update `GOOGLE_TOKEN_B64` on Railway.",
+                parse_mode="Markdown",
+            )
+        elif not silent_if_empty:
+            await app.bot.send_message(chat_id, f"Couldn't scan Gmail right now.\nError: {e}")
+        return
+
+    auto_added    = report["auto_added"]
+    needs_confirm = report["needs_confirm"]
+
+    for ev in auto_added:
+        t_str = _format_time_slot(ev.get("start_time"), ev.get("end_time"))
+        loc   = f"\n📍 {ev['location']}" if ev.get("location") else ""
+        warn  = f"\n⚠️ Overlaps with: {', '.join(ev['conflicts'])}" if ev.get("conflicts") else ""
+        msg = (
+            f"📧 Auto-Added Event from Email\n\n"
+            f"Title: {ev['title']}\n"
+            f"When: {ev['date']} ({t_str}){loc}\n"
+            f"From: {ev['sender']}\n"
+            f"Subject: {ev['subject']}{warn}"
+        )
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("↩️ Undo (Remove from Calendar)", callback_data=f"mail_undo_{ev['event_id']}")]
+        ])
+        await app.bot.send_message(chat_id, msg, reply_markup=markup)
+
+    for prop in needs_confirm:
+        t_str = _format_time_slot(prop.get("start_time"), prop.get("end_time"))
+        loc   = f"\n📍 {prop['location']}" if prop.get("location") else ""
+        warn  = f"\n⚠️ Overlaps with: {', '.join(prop['conflicts'])}" if prop.get("conflicts") else ""
+        conf  = int(round(prop.get("confidence", 0) * 100))
+        msg = (
+            f"📧 Possible Event Found in Email ({conf}% confidence)\n\n"
+            f"Title: {prop['title']}\n"
+            f"When: {prop['date']} ({t_str}){loc}\n"
+            f"From: {prop['sender']}\n"
+            f"Subject: {prop['subject']}{warn}"
+        )
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Add to Calendar", callback_data=f"mail_add_{prop['proposal_id']}"),
+                InlineKeyboardButton("❌ Ignore", callback_data=f"mail_ignore_{prop['proposal_id']}"),
+            ]
+        ])
+        await app.bot.send_message(chat_id, msg, reply_markup=markup)
+
+    if not auto_added and not needs_confirm and not silent_if_empty:
+        await app.bot.send_message(
+            chat_id,
+            f"Checked {report['scanned']} new email(s) — no new calendar events found!",
+        )
+
+
+# ── Explicit Routines (/routines, /addroutine, /removeroutine) ────────────────
+
+VALID_ROUTINE_DAYS = {
+    "daily", "weekday", "weekdays", "weekend", "weekends",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+}
+
+
+async def cmd_routines(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    routines = db.list_routines()
+    if not routines:
+        await update.message.reply_text(
+            f"No saved anchor routines yet, {NAME}.\n\n"
+            "Add one with:\n"
+            "/addroutine weekday 9am-11am - Deep work\n"
+            "/addroutine monday 7pm - Gym\n"
+            "/addroutine daily 8am - Morning review"
+        )
+        return
+
+    lines = [f"Your saved weekly routines, {NAME}:\n"]
+    for r in routines:
+        t = _format_time_slot(r.get("start_time"), r.get("end_time"))
+        lines.append(f"#{r['id']} • {r['day_of_week'].capitalize()} ({t}) — {r['title']}")
+    lines.append("\nRemove with: /removeroutine <id>")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_addroutine(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text(
+            "Usage: /addroutine <day> [time] - <title>\n\n"
+            "Examples:\n"
+            "/addroutine weekday 9am-11am - Deep work\n"
+            "/addroutine monday 7pm - Gym\n"
+            "/addroutine daily 8:30am - Plan day\n\n"
+            "Days: daily, weekday, weekend, monday..sunday"
+        )
+        return
+
+    day_rule = context.args[0].lower()
+    if day_rule not in VALID_ROUTINE_DAYS:
+        await update.message.reply_text(
+            f"Unrecognized day '{day_rule}'. Use: daily, weekday, weekend, or monday..sunday."
+        )
+        return
+
+    rest = " ".join(context.args[1:])
+    tz = pytz.timezone(get_timezone())
+    base_date = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    start_hm, end_hm = None, None
+    start_dt, end_dt, title = parse_time_range(rest, base_date, tz)
+    if start_dt and end_dt:
+        start_hm = start_dt.strftime("%H:%M")
+        end_hm   = end_dt.strftime("%H:%M")
+    else:
+        start_dt, title = parse_single_time(rest, base_date, tz)
+        if start_dt:
+            start_hm = start_dt.strftime("%H:%M")
+            end_hm   = None
+
+    title = title.strip(" -–—")
+    if not title:
+        await update.message.reply_text("Please include a routine title, e.g. `/addroutine weekday 9am-11am - Deep work`")
+        return
+
+    rid = db.add_routine(day_rule, title, start_hm, end_hm)
+    t_str = _format_time_slot(start_hm, end_hm)
+    await update.message.reply_text(
+        f"✅ Routine #{rid} saved!\n"
+        f"{day_rule.capitalize()} ({t_str}) — {title}\n\n"
+        "It will automatically be included in your /planweek drafts."
+    )
+
+
+async def cmd_removeroutine(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /removeroutine <id>\nUse /routines to see IDs.")
+        return
+    rid = int(context.args[0])
+    if db.remove_routine(rid):
+        await update.message.reply_text(f"🗑️ Routine #{rid} removed.")
+    else:
+        await update.message.reply_text(f"Couldn't find routine #{rid}. Use /routines to check.")
+
 
 # ── Flask Web Server for Siri ───────────────────────────────────────────────
 server = Flask(__name__)
@@ -770,6 +1209,11 @@ def main():
 
     app.add_handler(CommandHandler("start",         start))
     app.add_handler(CommandHandler("plan",          plan))
+    app.add_handler(CommandHandler("planweek",      cmd_planweek))
+    app.add_handler(CommandHandler("checkmail",     cmd_checkmail))
+    app.add_handler(CommandHandler("routines",      cmd_routines))
+    app.add_handler(CommandHandler("addroutine",    cmd_addroutine))
+    app.add_handler(CommandHandler("removeroutine", cmd_removeroutine))
     app.add_handler(CommandHandler("review",        review))
     app.add_handler(CommandHandler("delete",        cmd_delete))
     app.add_handler(CommandHandler("siri_delete",   cmd_siri_delete))
@@ -786,7 +1230,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tasks))
 
-    setup_scheduler(app, YOUR_CHAT_ID, TIMEZONE)
+    setup_scheduler(app, YOUR_CHAT_ID, get_timezone())
 
     logger.info("Bot is running for " + NAME + " (" + TIMEZONE + ")...")
     

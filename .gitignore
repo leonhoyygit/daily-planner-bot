@@ -1,6 +1,7 @@
 credentials.json
-credentials.json
 venv/
 token.json
-credentials.json
+config.json
+planner.db
+__pycache__/
 .DS_Store

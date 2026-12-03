@@ -1,0 +1,233 @@
+"""
+ai_client.py — Gemini 2.5 Flash client for structured weekly prediction and email event extraction.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+
+logger = logging.getLogger(__name__)
+
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+_client = None
+
+
+def _get_api_key() -> str | None:
+    key = os.environ.get("GEMINI_API_KEY")
+    if key:
+        return key.strip()
+    if os.path.exists("config.json"):
+        try:
+            with open("config.json") as f:
+                cfg = json.load(f)
+            return cfg.get("gemini_api_key")
+        except Exception:
+            pass
+    return None
+
+
+def is_ai_configured() -> bool:
+    return bool(_get_api_key())
+
+
+def _get_client():
+    global _client
+    if _client is not None:
+        return _client
+    api_key = _get_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set. Add it to config.json ('gemini_api_key') or your Railway env vars."
+        )
+    from google import genai
+
+    _client = genai.Client(api_key=api_key)
+    return _client
+
+
+def _parse_json_response(text: str) -> dict | list:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _generate_json(prompt: str) -> dict | list:
+    from google.genai import types
+
+    client = _get_client()
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    return _parse_json_response(response.text)
+
+
+# ── Email Event Extraction ────────────────────────────────────────────────────
+
+def extract_event_from_email(
+    subject: str,
+    sender: str,
+    received_date: str,
+    body_text: str,
+    timezone: str,
+) -> dict:
+    """
+    Analyze an email and extract a single calendar event if one is clearly scheduled.
+
+    Returns dict:
+      {
+        "has_event": bool,
+        "confidence": float (0.0 to 1.0),
+        "title": str,
+        "date": "YYYY-MM-DD" or None,
+        "start_time": "HH:MM" (24h) or None,
+        "end_time": "HH:MM" (24h) or None,
+        "location": str or None,
+        "notes": str or None
+      }
+    """
+    prompt = f"""You are a personal calendar assistant. Decide whether this email describes a concrete calendar event (flight, hotel check-in, restaurant reservation, doctor/dentist appointment, meeting, interview, concert/ticket, bill/task deadline) that should be added to the user's Google Calendar.
+
+Ignore marketing newsletters, shipping updates without a delivery appointment, generic receipts, password resets, or vague "let's catch up sometime" messages.
+
+User timezone: {timezone}
+Email received date: {received_date}
+From: {sender}
+Subject: {subject}
+
+Body:
+\"\"\"
+{body_text[:4000]}
+\"\"\"
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "has_event": boolean,
+  "confidence": number, // 0.0 to 1.0. Use >= 0.85 ONLY when date and event intent are unambiguous (e.g. confirmed booking, flight, invite, appointment). Use 0.55-0.84 when likely an event but needs user confirmation. Use < 0.55 if not an event.
+  "title": string, // concise calendar title, max 60 chars
+  "date": string or null, // YYYY-MM-DD in user's timezone
+  "start_time": string or null, // 24-hour HH:MM, or null for all-day
+  "end_time": string or null, // 24-hour HH:MM, or null (default 1h if start_time is set)
+  "location": string or null,
+  "notes": string or null // brief helpful detail (confirmation #, meeting link, etc.)
+}}
+"""
+    try:
+        result = _generate_json(prompt)
+        if not isinstance(result, dict):
+            return {"has_event": False, "confidence": 0.0}
+        return {
+            "has_event": bool(result.get("has_event", False)),
+            "confidence": float(result.get("confidence", 0.0) or 0.0),
+            "title": (result.get("title") or subject or "Email Event").strip()[:80],
+            "date": result.get("date"),
+            "start_time": result.get("start_time"),
+            "end_time": result.get("end_time"),
+            "location": result.get("location"),
+            "notes": result.get("notes"),
+        }
+    except Exception as e:
+        logger.error("Gemini email extraction failed: %s", e)
+        return {"has_event": False, "confidence": 0.0, "error": str(e)}
+
+
+# ── Weekly Routine & Next-Step Prediction ─────────────────────────────────────
+
+def predict_weekly_plan(
+    recurring_patterns: list[dict],
+    unfinished_tasks: list[dict],
+    existing_next_week: list[dict],
+    explicit_routines: list[dict],
+    target_week_dates: list[dict],
+    timezone: str,
+) -> list[dict]:
+    """
+    Synthesize next week's proposed schedule (Mon-Sun) from:
+      - recurring_patterns mined from the past 6 weeks of Google Calendar
+      - unfinished_tasks (marked ❌ in the past week)
+      - existing_next_week events (to avoid duplicates and time conflicts)
+      - explicit_routines defined by the user
+      - target_week_dates: [{"day": "Monday", "date": "2026-12-07"}, ...]
+
+    Returns list of dicts:
+      [
+        {
+          "date": "YYYY-MM-DD",
+          "day": "Monday",
+          "title": "Deep work",
+          "start_time": "09:00" or None,
+          "end_time": "11:00" or None,
+          "reason": "Every Mon/Wed (4/6 wks)",
+          "selected": true
+        }, ...
+      ]
+    """
+    payload = {
+        "timezone": timezone,
+        "target_week_dates": target_week_dates,
+        "explicit_routines": explicit_routines,
+        "recurring_patterns_past_6_weeks": recurring_patterns[:40],
+        "unfinished_tasks_this_week": unfinished_tasks[:15],
+        "already_scheduled_next_week": existing_next_week[:40],
+    }
+
+    prompt = f"""You are a proactive weekly planning assistant. Based on the user's recurring calendar history, explicit routines, and unfinished tasks from this week, propose a realistic, uncluttered schedule for next week (Mon-Sun).
+
+Rules:
+1. Include all `explicit_routines` on their matching days unless an identical event is already in `already_scheduled_next_week`.
+2. Include strong recurring patterns from `recurring_patterns_past_6_weeks` (preferring routines with good completion rates).
+3. For `unfinished_tasks_this_week`, suggest carrying over important unfinished tasks into open slots early next week (Mon-Wed) with reason "Carryover from last week", or suggest a natural next step if appropriate.
+4. NEVER duplicate an event that is already in `already_scheduled_next_week` on the same day.
+5. Avoid overlapping times with `already_scheduled_next_week` or other proposed events on the same day.
+6. Keep the schedule practical (at most 6 proposed events per day, sorted chronologically by date and start_time).
+
+Input data:
+{json.dumps(payload, indent=2)}
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "events": [
+    {{
+      "date": "YYYY-MM-DD",
+      "day": "Monday",
+      "title": "Concise event title",
+      "start_time": "HH:MM or null",
+      "end_time": "HH:MM or null",
+      "reason": "Short reason (max 40 chars)"
+    }}
+  ]
+}}
+"""
+    result = _generate_json(prompt)
+    raw_events = result.get("events", []) if isinstance(result, dict) else []
+    valid_dates = {d["date"]: d["day"] for d in target_week_dates}
+
+    cleaned = []
+    for ev in raw_events:
+        date_str = ev.get("date")
+        title = (ev.get("title") or "").strip()
+        if not date_str or date_str not in valid_dates or not title:
+            continue
+        cleaned.append(
+            {
+                "date": date_str,
+                "day": valid_dates[date_str],
+                "title": title[:80],
+                "start_time": ev.get("start_time") or None,
+                "end_time": ev.get("end_time") or None,
+                "reason": (ev.get("reason") or "Predicted routine").strip()[:50],
+                "selected": True,
+            }
+        )
+
+    cleaned.sort(key=lambda x: (x["date"], x["start_time"] or "99:99"))
+    return cleaned
