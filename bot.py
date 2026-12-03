@@ -7,7 +7,7 @@ import threading
 from flask import Flask
 from datetime import datetime
 import pytz
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ContextTypes, filters
@@ -1320,8 +1320,36 @@ def run_flask():
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
+BOT_COMMANDS = [
+    BotCommand("plan",          "Add today's tasks to Google Calendar"),
+    BotCommand("planweek",      "Predict & confirm next week's schedule"),
+    BotCommand("review",        "Evening task check-in"),
+    BotCommand("delete",        "Delete a calendar event"),
+    BotCommand("mailsummary",   "Summarize recent Gmail (e.g. /mailsummary 3d)"),
+    BotCommand("checkmail",     "Scan Gmail for calendar events now"),
+    BotCommand("routines",      "View saved weekly routines"),
+    BotCommand("addroutine",    "Add a recurring routine anchor"),
+    BotCommand("removeroutine", "Remove a saved routine by ID"),
+    BotCommand("habits",        "View habits & streaks"),
+    BotCommand("habitcheck",    "Log today's habits"),
+    BotCommand("addhabit",      "Add a recurring habit"),
+    BotCommand("setreward",     "Set a monthly reward for a habit"),
+    BotCommand("removehabit",   "Remove a habit"),
+    BotCommand("weeklyhabits",  "Weekly habit summary"),
+    BotCommand("monthlyhabits", "Monthly habit progress & rewards"),
+    BotCommand("timezone",      "Show current timezone"),
+    BotCommand("settimezone",   "Switch timezone (hk, japan, us, etc.)"),
+    BotCommand("start",         "Show help & command list"),
+]
+
+
+async def _register_commands(app: Application):
+    await app.bot.set_my_commands(BOT_COMMANDS)
+    logger.info("Registered %d Telegram slash commands.", len(BOT_COMMANDS))
+
+
 def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(_register_commands).build()
 
     app.add_handler(CommandHandler("start",         start))
     app.add_handler(CommandHandler("plan",          plan))
