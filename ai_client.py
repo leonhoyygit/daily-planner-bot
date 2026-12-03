@@ -231,3 +231,70 @@ Return ONLY valid JSON with this exact schema:
 
     cleaned.sort(key=lambda x: (x["date"], x["start_time"] or "99:99"))
     return cleaned
+
+
+# ── Email Inbox Digest Summarization ──────────────────────────────────────────
+
+def summarize_emails(emails: list[dict], timezone: str = "Asia/Tokyo") -> dict:
+    """
+    Group and summarize a batch of recent emails into:
+      - needs_action
+      - fyi
+      - receipts_notifications
+    while aggressively dropping any remaining scam, phishing, spam, or marketing emails.
+    """
+    compact_emails = [
+        {
+            "sender":  (e.get("sender") or "Unknown")[:100],
+            "subject": (e.get("subject") or "(No Subject)")[:150],
+            "date":    (e.get("date") or "")[:60],
+            "snippet": (e.get("body") or "")[:600],
+        }
+        for e in emails[:35]
+    ]
+
+    prompt = f"""You are a personal executive assistant summarizing the user's recent Gmail inbox.
+
+User timezone: {timezone}
+
+Rules:
+1. AGGRESSIVELY EXCLUDE any scam, phishing, spam, cold sales outreach, newsletters, promotional/marketing offers, or social notifications. Count how many you excluded in `dropped_spam_or_marketing`.
+2. Group every legitimate email into exactly one category:
+   - `needs_action`: requires a reply, decision, payment, RSVP, or task from the user.
+   - `fyi`: personal/work updates, meeting notes, shipping/travel updates, or important announcements that don't need immediate action.
+   - `receipts_notifications`: order receipts, bank/card alerts, login/security alerts, calendar confirmations.
+3. Write ONE concise, clear line per email (max 100 chars) in `summary` — include key dates, amounts, or action needed.
+4. Keep `sender` short and human-readable (e.g. "Cathay Pacific", "Alex Chen", "HSBC" instead of raw email headers).
+
+Emails:
+{json.dumps(compact_emails, indent=2)}
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "needs_action": [{{"sender": "Short Name", "summary": "One-line summary"}}],
+  "fyi": [{{"sender": "Short Name", "summary": "One-line summary"}}],
+  "receipts_notifications": [{{"sender": "Short Name", "summary": "One-line summary"}}],
+  "dropped_spam_or_marketing": 0
+}}
+"""
+    result = _generate_json(prompt)
+    if not isinstance(result, dict):
+        raise ValueError("Unexpected non-dict JSON from Gemini summarize_emails")
+
+    def _clean_list(items):
+        out = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            sender = (item.get("sender") or "Unknown").strip()[:50]
+            summary = (item.get("summary") or "").strip()[:140]
+            if summary:
+                out.append({"sender": sender, "summary": summary})
+        return out
+
+    return {
+        "needs_action":              _clean_list(result.get("needs_action")),
+        "fyi":                       _clean_list(result.get("fyi")),
+        "receipts_notifications":    _clean_list(result.get("receipts_notifications")),
+        "dropped_spam_or_marketing": int(result.get("dropped_spam_or_marketing", 0) or 0),
+    }

@@ -139,6 +139,52 @@ class TestEmailScanner(unittest.TestCase):
         report2 = es.scan_recent_emails("Asia/Hong_Kong")
         self.assertEqual(report2["scanned"], 0)
 
+    def test_is_marketing_or_bulk_filters_scam_and_promo(self):
+        # Promotions label -> blocked
+        self.assertTrue(es.is_marketing_or_bulk({}, ["INBOX", "CATEGORY_PROMOTIONS"], "Hello"))
+        # Bulk precedence -> blocked
+        self.assertTrue(es.is_marketing_or_bulk({"precedence": "bulk"}, ["INBOX"], "Update"))
+        # List-Unsubscribe + promo subject -> blocked
+        self.assertTrue(es.is_marketing_or_bulk({"list-unsubscribe": "<mailto:u@x>"}, ["INBOX"], "50% off Flash Sale!"))
+        # Obvious scam -> blocked even without headers
+        self.assertTrue(es.is_marketing_or_bulk({}, ["INBOX"], "Urgent: Claim your prize now!"))
+        self.assertTrue(es.is_marketing_or_bulk({}, ["INBOX"], "Please verify your bank password immediately"))
+        # Legitimate receipt with List-Unsubscribe -> kept
+        self.assertFalse(es.is_marketing_or_bulk({"list-unsubscribe": "<mailto:u@x>"}, ["INBOX"], "Your Uber receipt for Tuesday"))
+        # Personal email -> kept
+        self.assertFalse(es.is_marketing_or_bulk({}, ["INBOX"], "Contract review for Q4"))
+
+    @patch("email_scanner.ai_client.is_ai_configured", return_value=True)
+    @patch("email_scanner.ai_client.summarize_emails")
+    @patch("email_scanner.fetch_emails_for_summary")
+    def test_build_email_digest_grouped_and_fallback(self, mock_fetch, mock_summarize, mock_ai_cfg):
+        mock_fetch.return_value = {
+            "emails": [
+                {"sender": "Boss <boss@co.com>", "subject": "Approve budget", "date": "Thu", "body": "Please sign off by 5pm."},
+                {"sender": "Uber", "subject": "Trip receipt", "date": "Thu", "body": "Total HK$85"},
+            ],
+            "filtered": 3,
+        }
+        mock_summarize.return_value = {
+            "needs_action": [{"sender": "Boss", "summary": "Approve budget by 5pm"}],
+            "fyi": [],
+            "receipts_notifications": [{"sender": "Uber", "summary": "Trip receipt HK$85"}],
+            "dropped_spam_or_marketing": 1,
+        }
+
+        digest = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
+        self.assertTrue(digest["used_ai"])
+        self.assertEqual(digest["filtered"], 4)  # 3 local + 1 AI-dropped
+        self.assertEqual(len(digest["groups"]["needs_action"]), 1)
+        self.assertEqual(len(digest["groups"]["receipts_notifications"]), 1)
+
+        # Fallback when Gemini raises an exception
+        mock_summarize.side_effect = RuntimeError("quota exceeded")
+        fallback = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
+        self.assertFalse(fallback["used_ai"])
+        self.assertEqual(len(fallback["raw_emails"]), 2)
+        self.assertEqual(fallback["filtered"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

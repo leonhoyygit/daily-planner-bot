@@ -11,6 +11,18 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
     tz        = pytz.timezone(timezone)
     scheduler = AsyncIOScheduler(timezone=tz)
 
+    async def morning_email_summary():
+        from bot import send_email_summary
+        # Covers overnight since yesterday's 7:00 PM summary (13 hours)
+        await send_email_summary(app, chat_id, hours=13, label="Morning", silent_if_empty=False)
+        logger.info("Morning email summary (8:00am) sent.")
+
+    async def evening_email_summary():
+        from bot import send_email_summary
+        # Covers daytime since this morning's 8:00 AM summary (11 hours)
+        await send_email_summary(app, chat_id, hours=11, label="Evening", silent_if_empty=False)
+        logger.info("Evening email summary (7:00pm) sent.")
+
     async def daily_email_scan():
         from bot import run_email_scan_and_notify
         await run_email_scan_and_notify(app, chat_id, silent_if_empty=True)
@@ -44,16 +56,18 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
         await send_month_end_rewards(app, chat_id)
         logger.info("Month-end reward check sent.")
 
-    scheduler.add_job(daily_email_scan,     CronTrigger(hour=8,  minute=15, timezone=tz), id="daily_email")
-    scheduler.add_job(morning_prompt,       CronTrigger(hour=8,  minute=30, timezone=tz), id="morning")
-    scheduler.add_job(evening_review,       CronTrigger(hour=21, minute=0,  timezone=tz), id="evening")
-    scheduler.add_job(weekly_summary,       CronTrigger(day_of_week="sun", hour=20, minute=0,  timezone=tz), id="weekly")
-    scheduler.add_job(weekly_plan_proposal, CronTrigger(day_of_week="sun", hour=20, minute=30, timezone=tz), id="weekly_plan")
-    scheduler.add_job(month_end_check,      CronTrigger(day=1, hour=9, minute=0, timezone=tz), id="month_end")
+    scheduler.add_job(morning_email_summary, CronTrigger(hour=8,  minute=0,  timezone=tz), id="email_summary_am")
+    scheduler.add_job(daily_email_scan,      CronTrigger(hour=8,  minute=15, timezone=tz), id="daily_email")
+    scheduler.add_job(morning_prompt,        CronTrigger(hour=8,  minute=30, timezone=tz), id="morning")
+    scheduler.add_job(evening_email_summary, CronTrigger(hour=19, minute=0,  timezone=tz), id="email_summary_pm")
+    scheduler.add_job(evening_review,        CronTrigger(hour=21, minute=0,  timezone=tz), id="evening")
+    scheduler.add_job(weekly_summary,        CronTrigger(day_of_week="sun", hour=20, minute=0,  timezone=tz), id="weekly")
+    scheduler.add_job(weekly_plan_proposal,  CronTrigger(day_of_week="sun", hour=20, minute=30, timezone=tz), id="weekly_plan")
+    scheduler.add_job(month_end_check,       CronTrigger(day=1, hour=9, minute=0, timezone=tz), id="month_end")
 
     scheduler.start()
     logger.info(
         "Scheduler started (" + timezone + "): "
-        "email 8:15am, morning 8:30am, evening 9pm, weekly habits Sun 8pm, weekly plan Sun 8:30pm"
+        "mail summary 8am & 7pm, event scan 8:15am, morning 8:30am, evening 9pm, weekly Sun 8pm/8:30pm"
     )
     return scheduler

@@ -336,3 +336,149 @@ def undo_auto_added_event(event_id: str):
     """Delete an auto-added email event from Google Calendar and record undo in DB."""
     delete_event(event_id)
     db.update_email_status_by_event_id(event_id, "undone")
+
+
+# ── Email Digest (summaries) ──────────────────────────────────────────────────
+
+SUMMARY_QUERY = "in:inbox -in:spam -category:promotions -category:social -category:forums"
+
+_BLOCKED_LABELS = {"SPAM", "TRASH", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"}
+
+_MARKETING_SUBJECT = re.compile(
+    r"(\b\d{1,2}% off\b|\bsale\b|\bdeal(s)?\b|\bdiscount\b|\bpromo(tion)?\b|\bcoupon\b|"
+    r"\bnewsletter\b|\bunsubscribe\b|\blimited time\b|\bflash sale\b|\bfree shipping\b|"
+    r"\bwebinar\b|\bspecial offer\b|\bexclusive offer\b|\bbest price\b|"
+    r"\bclaim your prize\b|\byou(?:'ve| have)? won\b|\blottery\b|\bcrypto giveaway\b|"
+    r"\bact now\b|\burgent.*account suspended\b)",
+    re.IGNORECASE,
+)
+
+_SCAM_SUBJECT = re.compile(
+    r"(\bclaim your (?:prize|reward|winnings)\b|\byou(?:'ve| have)? won\b|\blottery\b|"
+    r"\bcrypto giveaway\b|\bdouble your bitcoin\b|\binheritance fund\b|"
+    r"\baccount (?:will be )?suspended\b|\bverify your (?:bank|wallet|password)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_marketing_or_bulk(headers: dict, labels: list[str] | None, subject: str = "") -> bool:
+    """
+    Local filter for marketing, bulk, and obvious scam mail so it never reaches Gemini.
+    `headers` keys must be lower-cased.
+    """
+    if set(labels or []) & _BLOCKED_LABELS:
+        return True
+    if _SCAM_SUBJECT.search(subject or ""):
+        return True
+    precedence = (headers.get("precedence") or "").lower()
+    if precedence in ("bulk", "list", "junk"):
+        return True
+    # Newsletters/marketing almost always carry List-Unsubscribe; transactional mail
+    # (receipts, security alerts) sometimes does too, so only drop it when the
+    # subject also reads like marketing.
+    if headers.get("list-unsubscribe") and _MARKETING_SUBJECT.search(subject or ""):
+        return True
+    if _MARKETING_SUBJECT.search(subject or "") and headers.get("list-id"):
+        return True
+    return False
+
+
+def fetch_emails_for_summary(hours: int = 12, max_messages: int = 40) -> dict:
+    """
+    Fetch inbox emails from the last `hours` hours for the digest.
+
+    Returns {"emails": [{"sender","subject","date","body"}], "filtered": int}
+    """
+    import time
+
+    after_epoch = int(time.time()) - hours * 3600
+    service = get_gmail_service()
+    res = service.users().messages().list(
+        userId="me",
+        q=f"{SUMMARY_QUERY} after:{after_epoch}",
+        maxResults=max_messages,
+    ).execute()
+
+    emails = []
+    filtered = 0
+    for msg_meta in res.get("messages", []) or []:
+        msg = service.users().messages().get(userId="me", id=msg_meta["id"], format="full").execute()
+        payload = msg.get("payload", {})
+        headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+        subject = headers.get("subject", "(No Subject)")
+
+        if is_marketing_or_bulk(headers, msg.get("labelIds"), subject):
+            filtered += 1
+            continue
+
+        body_text, _ = extract_email_content(payload)
+        emails.append({
+            "sender":  headers.get("from", "Unknown Sender"),
+            "subject": subject,
+            "date":    headers.get("date", ""),
+            "body":    (body_text or msg.get("snippet", ""))[:1500],
+        })
+
+    return {"emails": emails, "filtered": filtered}
+
+
+def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messages: int = 40) -> dict:
+    """
+    Fetch recent inbox emails, filter out scam/marketing/bulk mail, and summarize
+    into grouped categories via Gemini (with a plain-list fallback if AI fails).
+
+    Returns:
+      {
+        "hours": int,
+        "total_fetched": int,
+        "filtered": int,
+        "used_ai": bool,
+        "groups": {
+          "needs_action": [{"sender", "summary"}],
+          "fyi": [{"sender", "summary"}],
+          "receipts_notifications": [{"sender", "summary"}],
+        },
+        "raw_emails": [...],
+      }
+    """
+    fetched = fetch_emails_for_summary(hours=hours, max_messages=max_messages)
+    emails = fetched["emails"]
+    filtered = fetched["filtered"]
+
+    if not emails:
+        return {
+            "hours":         hours,
+            "total_fetched": 0,
+            "filtered":      filtered,
+            "used_ai":       False,
+            "groups":        {"needs_action": [], "fyi": [], "receipts_notifications": []},
+            "raw_emails":    [],
+        }
+
+    if ai_client.is_ai_configured():
+        try:
+            ai_result = ai_client.summarize_emails(emails, timezone=timezone)
+            dropped = int(ai_result.get("dropped_spam_or_marketing", 0) or 0)
+            return {
+                "hours":         hours,
+                "total_fetched": len(emails),
+                "filtered":      filtered + dropped,
+                "used_ai":       True,
+                "groups": {
+                    "needs_action":           ai_result.get("needs_action", []),
+                    "fyi":                    ai_result.get("fyi", []),
+                    "receipts_notifications": ai_result.get("receipts_notifications", []),
+                },
+                "raw_emails": emails,
+            }
+        except Exception as e:
+            logger.warning("Gemini email digest failed, falling back to plain list: %s", e)
+
+    return {
+        "hours":         hours,
+        "total_fetched": len(emails),
+        "filtered":      filtered,
+        "used_ai":       False,
+        "groups":        {"needs_action": [], "fyi": [], "receipts_notifications": []},
+        "raw_emails":    emails,
+    }

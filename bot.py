@@ -38,6 +38,7 @@ from email_scanner import (
     approve_email_proposal,
     ignore_email_proposal,
     undo_auto_added_event,
+    build_email_digest,
 )
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -86,7 +87,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/routines      - View saved weekly routines\n"
         "/addroutine    - Add a recurring routine anchor\n"
         "/removeroutine - Remove a routine by ID\n"
-        "/checkmail     - Scan Gmail for new events now\n\n"
+        "/checkmail     - Scan Gmail for calendar events now\n"
+        "/mailsummary   - Summarize recent Gmail (e.g. /mailsummary 3d)\n\n"
         "HABIT COMMANDS\n"
         "/addhabit      - Add a recurring habit\n"
         "/setreward     - Set a monthly reward\n"
@@ -1066,6 +1068,118 @@ async def run_email_scan_and_notify(app, chat_id: int, silent_if_empty: bool = T
         )
 
 
+# ── Gmail Inbox Summary (/mailsummary + 8am/7pm schedule) ─────────────────────
+
+def _parse_summary_hours(args: list[str] | None, default_hours: int = 24) -> int:
+    """Parse optional range arg like '12h', '2d', '3' (days) into hours (1..168)."""
+    if not args:
+        return default_hours
+    raw = args[0].strip().lower()
+    if raw.endswith("h") and raw[:-1].isdigit():
+        return max(1, min(168, int(raw[:-1])))
+    if raw.endswith("d") and raw[:-1].isdigit():
+        return max(1, min(168, int(raw[:-1]) * 24))
+    if raw.isdigit():
+        return max(1, min(168, int(raw) * 24))
+    return default_hours
+
+
+def _format_hours_label(hours: int) -> str:
+    if hours % 24 == 0:
+        days = hours // 24
+        return "last 24h" if days == 1 else f"last {days}d"
+    return f"last {hours}h"
+
+
+def _format_email_digest_message(digest: dict, label: str | None = None) -> str:
+    range_str = _format_hours_label(digest["hours"])
+    prefix = f"{label} " if label else ""
+    header = f"📬 {prefix}Gmail Summary ({range_str})\n"
+
+    groups = digest["groups"]
+    needs_action = groups.get("needs_action", [])
+    fyi          = groups.get("fyi", [])
+    receipts     = groups.get("receipts_notifications", [])
+    filtered     = digest.get("filtered", 0)
+
+    if digest["used_ai"]:
+        if not (needs_action or fyi or receipts):
+            note = f" ({filtered} marketing/scam filtered out)" if filtered else ""
+            return f"{header}\nInbox is clean — no important emails{note}! ✨"
+
+        lines = [header]
+        if needs_action:
+            lines.append("🔴 Needs Action")
+            for item in needs_action:
+                lines.append(f"• {item['sender']}: {item['summary']}")
+            lines.append("")
+        if fyi:
+            lines.append("📌 FYI / Updates")
+            for item in fyi:
+                lines.append(f"• {item['sender']}: {item['summary']}")
+            lines.append("")
+        if receipts:
+            lines.append("🧾 Receipts & Notifications")
+            for item in receipts:
+                lines.append(f"• {item['sender']}: {item['summary']}")
+            lines.append("")
+        if filtered:
+            lines.append(f"🛡️ Filtered out {filtered} marketing/scam email(s).")
+        text = "\n".join(lines).strip()
+    else:
+        raw = digest.get("raw_emails", [])
+        if not raw:
+            note = f" ({filtered} marketing/scam filtered out)" if filtered else ""
+            return f"{header}\nInbox is clean — no important emails{note}! ✨"
+
+        lines = [header + "(Plain list fallback — AI summary unavailable)\n"]
+        for e in raw[:25]:
+            sender = e["sender"].split("<")[0].strip().strip('"') or e["sender"]
+            lines.append(f"• {sender} — {e['subject']}")
+        if filtered:
+            lines.append(f"\n🛡️ Filtered out {filtered} marketing/scam email(s).")
+        text = "\n".join(lines).strip()
+
+    if len(text) > 3950:
+        text = text[:3920] + "\n..."
+    return text
+
+
+async def cmd_mailsummary(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    hours = _parse_summary_hours(context.args, default_hours=24)
+    await update.message.reply_text(f"Summarizing your Gmail ({_format_hours_label(hours)})...")
+    await send_email_summary(context.application, update.effective_chat.id, hours=hours, label=None, silent_if_empty=False)
+
+
+async def send_email_summary(
+    app,
+    chat_id: int,
+    hours: int = 24,
+    label: str | None = None,
+    silent_if_empty: bool = False,
+):
+    try:
+        digest = build_email_digest(hours=hours, timezone=get_timezone())
+    except Exception as e:
+        logger.error("Gmail summary failed: %s", e)
+        if "REAUTH_NEEDED" in str(e):
+            await app.bot.send_message(
+                chat_id,
+                "🚨 **Gmail Access Needs One-Time Authorization**\n\n"
+                "Please re-authenticate locally once to approve `gmail.readonly` and update `GOOGLE_TOKEN_B64` on Railway.",
+                parse_mode="Markdown",
+            )
+        elif not silent_if_empty:
+            await app.bot.send_message(chat_id, f"Couldn't fetch your Gmail summary right now.\nError: {e}")
+        return
+
+    if silent_if_empty and digest["total_fetched"] == 0:
+        return
+
+    msg = _format_email_digest_message(digest, label=label)
+    await app.bot.send_message(chat_id, msg)
+
+
 # ── Explicit Routines (/routines, /addroutine, /removeroutine) ────────────────
 
 VALID_ROUTINE_DAYS = {
@@ -1213,6 +1327,7 @@ def main():
     app.add_handler(CommandHandler("plan",          plan))
     app.add_handler(CommandHandler("planweek",      cmd_planweek))
     app.add_handler(CommandHandler("checkmail",     cmd_checkmail))
+    app.add_handler(CommandHandler("mailsummary",   cmd_mailsummary))
     app.add_handler(CommandHandler("routines",      cmd_routines))
     app.add_handler(CommandHandler("addroutine",    cmd_addroutine))
     app.add_handler(CommandHandler("removeroutine", cmd_removeroutine))
