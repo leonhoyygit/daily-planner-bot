@@ -413,9 +413,11 @@ def fetch_emails_for_summary(hours: int = 12, max_messages: int = 40) -> dict:
 
         body_text, _ = extract_email_content(payload)
         thread_id = msg.get("threadId") or msg_meta["id"]
+        rfc822_id = (headers.get("message-id") or "").strip().strip("<>")
         emails.append({
             "id":        msg_meta["id"],
             "thread_id": thread_id,
+            "rfc822_id": rfc822_id,
             "gmail_url": f"https://mail.google.com/mail/u/0/#all/{thread_id}",
             "sender":    headers.get("from", "Unknown Sender"),
             "subject":   subject,
@@ -518,8 +520,12 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
         try:
             ai_result = ai_client.summarize_emails(emails, timezone=timezone)
             dropped = int(ai_result.get("dropped_spam_or_marketing", 0) or 0)
-            id_to_url = {
-                e.get("id"): e.get("gmail_url") or f"https://mail.google.com/mail/u/0/#all/{e.get('thread_id') or e.get('id')}"
+            id_to_meta = {
+                e.get("id"): {
+                    "gmail_url": e.get("gmail_url") or f"https://mail.google.com/mail/u/0/#all/{e.get('thread_id') or e.get('id')}",
+                    "thread_id": e.get("thread_id") or e.get("id"),
+                    "rfc822_id": e.get("rfc822_id") or "",
+                }
                 for e in emails
                 if e.get("id")
             }
@@ -529,8 +535,8 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
                 for it in items or []:
                     copy = dict(it)
                     mid = copy.get("message_id")
-                    if mid and mid in id_to_url:
-                        copy["gmail_url"] = id_to_url[mid]
+                    if mid and mid in id_to_meta:
+                        copy.update(id_to_meta[mid])
                     enriched.append(copy)
                 return enriched
 

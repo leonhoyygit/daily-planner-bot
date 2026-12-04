@@ -4,7 +4,9 @@ import logging
 import json
 import os
 import threading
-from flask import Flask
+from flask import Flask, request
+from urllib.parse import quote, urlencode
+import html as html_lib
 from datetime import datetime
 import pytz
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
@@ -1339,20 +1341,57 @@ def _format_email_digest_message(digest: dict, label: str | None = None) -> str:
     return text
 
 
+def _get_public_base_url() -> str | None:
+    """Return this bot's public HTTPS URL (Railway auto-sets RAILWAY_PUBLIC_DOMAIN)."""
+    explicit = (os.environ.get("PUBLIC_URL") or "").strip().rstrip("/")
+    if explicit:
+        return explicit if explicit.startswith("http") else f"https://{explicit}"
+    domain = (os.environ.get("RAILWAY_PUBLIC_DOMAIN") or "").strip().rstrip("/")
+    if domain:
+        return f"https://{domain}"
+    return None
+
+
+def _make_gmail_button_url(
+    thread_id: str | None = None,
+    rfc822_id: str | None = None,
+    fallback_url: str = "https://mail.google.com/mail/u/0/#inbox",
+) -> str:
+    """
+    Build a Railway /open_gmail redirect URL so iPhone jumps into the Gmail app
+    (googlegmail://), falling back to mail.google.com on desktop or local dev.
+    """
+    base = _get_public_base_url()
+    if not base:
+        return fallback_url
+    params = {}
+    if rfc822_id:
+        params["msgid"] = rfc822_id
+    if thread_id:
+        params["thread"] = thread_id
+    return f"{base}/open_gmail" + (f"?{urlencode(params)}" if params else "")
+
+
 def _build_email_digest_markup(digest: dict) -> InlineKeyboardMarkup:
     """Build direct Gmail deep-link buttons for Needs Action emails + Open Gmail Inbox."""
     keyboard = []
     needs_action = digest.get("groups", {}).get("needs_action", [])
     for item in needs_action[:6]:
-        url = item.get("gmail_url")
-        if not url:
+        fallback = item.get("gmail_url")
+        if not fallback:
             continue
+        url = _make_gmail_button_url(
+            thread_id=item.get("thread_id"),
+            rfc822_id=item.get("rfc822_id"),
+            fallback_url=fallback,
+        )
         label = f"📧 {item['sender']}: {item['summary']}"
         if len(label) > 48:
             label = label[:45] + "..."
         keyboard.append([InlineKeyboardButton(label, url=url)])
 
-    keyboard.append([InlineKeyboardButton("📬 Open Gmail Inbox", url="https://mail.google.com/mail/u/0/#inbox")])
+    inbox_url = _make_gmail_button_url(fallback_url="https://mail.google.com/mail/u/0/#inbox")
+    keyboard.append([InlineKeyboardButton("📬 Open Gmail App", url=inbox_url)])
     return InlineKeyboardMarkup(keyboard)
 
 
@@ -1506,6 +1545,63 @@ server = Flask(__name__)
 @server.route("/")
 def health_check():
     return "Bot is running!"
+
+
+@server.route("/open_gmail")
+def open_gmail_redirect():
+    """
+    HTTPS redirect shim for Telegram inline buttons -> iOS Gmail app (googlegmail://),
+    with automatic web fallback for desktop browsers.
+    """
+    msgid  = (request.args.get("msgid") or "").strip().strip("<>")
+    thread = (request.args.get("thread") or "").strip()
+
+    if msgid:
+        ios_url = "googlegmail:///search?q=" + quote("rfc822msgid:" + msgid, safe="")
+    else:
+        ios_url = "googlegmail://"
+
+    if thread:
+        web_url = "https://mail.google.com/mail/u/0/#all/" + quote(thread, safe="")
+    else:
+        web_url = "https://mail.google.com/mail/u/0/#inbox"
+
+    ios_js  = json.dumps(ios_url)
+    web_js  = json.dumps(web_url)
+    ios_esc = html_lib.escape(ios_url, quote=True)
+    web_esc = html_lib.escape(web_url, quote=True)
+
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Opening Gmail...</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; text-align: center; padding: 48px 20px; background: #f8f9fa; color: #202124; }}
+    .btn {{ display: inline-block; margin: 12px 8px; padding: 14px 24px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 16px; }}
+    .primary {{ background: #1a73e8; color: #fff; }}
+    .secondary {{ background: #e8eaed; color: #202124; }}
+  </style>
+</head>
+<body>
+  <h2>Opening Gmail...</h2>
+  <p>If Gmail didn't open automatically, tap below:</p>
+  <a class="btn primary" href="{ios_esc}">Open in Gmail App</a>
+  <br>
+  <a class="btn secondary" href="{web_esc}">Open in Browser</a>
+  <script>
+    var iosUrl = {ios_js};
+    var webUrl = {web_js};
+    var isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    if (isMobile) {{
+      window.location.href = iosUrl;
+    }} else {{
+      window.location.replace(webUrl);
+    }}
+  </script>
+</body>
+</html>"""
 
 @server.route("/siri_summary")
 def siri_summary_endpoint():
