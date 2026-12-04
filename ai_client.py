@@ -280,9 +280,9 @@ Emails:
 
 Return ONLY valid JSON with this exact schema:
 {{
-  "needs_action": [{{"sender": "Short Name", "summary": "One-line summary"}}],
-  "fyi": [{{"sender": "Short Name", "summary": "One-line summary"}}],
-  "receipts_notifications": [{{"sender": "Short Name", "summary": "One-line summary"}}],
+  "needs_action": [{{"message_id": "matching message_id from input", "sender": "Short Name", "summary": "One-line summary"}}],
+  "fyi": [{{"message_id": "matching message_id from input", "sender": "Short Name", "summary": "One-line summary"}}],
+  "receipts_notifications": [{{"message_id": "matching message_id from input", "sender": "Short Name", "summary": "One-line summary"}}],
   "upcoming_events": [
     {{
       "message_id": "matching message_id from input",
@@ -309,8 +309,9 @@ Return ONLY valid JSON with this exact schema:
                 continue
             sender = (item.get("sender") or "Unknown").strip()[:50]
             summary = (item.get("summary") or "").strip()[:140]
+            msg_id = (item.get("message_id") or "").strip()
             if summary:
-                out.append({"sender": sender, "summary": summary})
+                out.append({"message_id": msg_id, "sender": sender, "summary": summary})
         return out
 
     clean_events = []

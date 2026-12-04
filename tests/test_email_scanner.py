@@ -160,15 +160,15 @@ class TestEmailScanner(unittest.TestCase):
     def test_build_email_digest_grouped_and_fallback(self, mock_fetch, mock_summarize, mock_ai_cfg):
         mock_fetch.return_value = {
             "emails": [
-                {"sender": "Boss <boss@co.com>", "subject": "Approve budget", "date": "Thu", "body": "Please sign off by 5pm."},
-                {"sender": "Uber", "subject": "Trip receipt", "date": "Thu", "body": "Total HK$85"},
+                {"id": "msg_boss", "thread_id": "thr_boss", "sender": "Boss <boss@co.com>", "subject": "Approve budget", "date": "Thu", "body": "Please sign off by 5pm."},
+                {"id": "msg_uber", "thread_id": "thr_uber", "sender": "Uber", "subject": "Trip receipt", "date": "Thu", "body": "Total HK$85"},
             ],
             "filtered": 3,
         }
         mock_summarize.return_value = {
-            "needs_action": [{"sender": "Boss", "summary": "Approve budget by 5pm"}],
+            "needs_action": [{"message_id": "msg_boss", "sender": "Boss", "summary": "Approve budget by 5pm"}],
             "fyi": [],
-            "receipts_notifications": [{"sender": "Uber", "summary": "Trip receipt HK$85"}],
+            "receipts_notifications": [{"message_id": "msg_uber", "sender": "Uber", "summary": "Trip receipt HK$85"}],
             "dropped_spam_or_marketing": 1,
         }
 
@@ -176,6 +176,10 @@ class TestEmailScanner(unittest.TestCase):
         self.assertTrue(digest["used_ai"])
         self.assertEqual(digest["filtered"], 4)  # 3 local + 1 AI-dropped
         self.assertEqual(len(digest["groups"]["needs_action"]), 1)
+        self.assertEqual(
+            digest["groups"]["needs_action"][0]["gmail_url"],
+            "https://mail.google.com/mail/u/0/#all/thr_boss",
+        )
         self.assertEqual(len(digest["groups"]["receipts_notifications"]), 1)
 
         # Fallback when Gemini raises an exception

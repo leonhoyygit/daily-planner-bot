@@ -1339,6 +1339,23 @@ def _format_email_digest_message(digest: dict, label: str | None = None) -> str:
     return text
 
 
+def _build_email_digest_markup(digest: dict) -> InlineKeyboardMarkup:
+    """Build direct Gmail deep-link buttons for Needs Action emails + Open Gmail Inbox."""
+    keyboard = []
+    needs_action = digest.get("groups", {}).get("needs_action", [])
+    for item in needs_action[:6]:
+        url = item.get("gmail_url")
+        if not url:
+            continue
+        label = f"📧 {item['sender']}: {item['summary']}"
+        if len(label) > 48:
+            label = label[:45] + "..."
+        keyboard.append([InlineKeyboardButton(label, url=url)])
+
+    keyboard.append([InlineKeyboardButton("📬 Open Gmail Inbox", url="https://mail.google.com/mail/u/0/#inbox")])
+    return InlineKeyboardMarkup(keyboard)
+
+
 async def cmd_mailsummary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     hours = _parse_summary_hours(context.args, default_hours=24)
     await update.message.reply_text(f"Summarizing your Gmail ({_format_hours_label(hours)})...")
@@ -1371,7 +1388,8 @@ async def send_email_summary(
         return
 
     msg = _format_email_digest_message(digest, label=label)
-    await app.bot.send_message(chat_id, msg)
+    markup = _build_email_digest_markup(digest)
+    await app.bot.send_message(chat_id, msg, reply_markup=markup)
 
     for prop in digest.get("event_proposals", []):
         t_str = _format_time_slot(prop.get("start_time"), prop.get("end_time"))

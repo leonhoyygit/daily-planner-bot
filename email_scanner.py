@@ -412,12 +412,15 @@ def fetch_emails_for_summary(hours: int = 12, max_messages: int = 40) -> dict:
             continue
 
         body_text, _ = extract_email_content(payload)
+        thread_id = msg.get("threadId") or msg_meta["id"]
         emails.append({
-            "id":      msg_meta["id"],
-            "sender":  headers.get("from", "Unknown Sender"),
-            "subject": subject,
-            "date":    headers.get("date", ""),
-            "body":    (body_text or msg.get("snippet", ""))[:1500],
+            "id":        msg_meta["id"],
+            "thread_id": thread_id,
+            "gmail_url": f"https://mail.google.com/mail/u/0/#all/{thread_id}",
+            "sender":    headers.get("from", "Unknown Sender"),
+            "subject":   subject,
+            "date":      headers.get("date", ""),
+            "body":      (body_text or msg.get("snippet", ""))[:1500],
         })
 
     return {"emails": emails, "filtered": filtered}
@@ -515,6 +518,22 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
         try:
             ai_result = ai_client.summarize_emails(emails, timezone=timezone)
             dropped = int(ai_result.get("dropped_spam_or_marketing", 0) or 0)
+            id_to_url = {
+                e.get("id"): e.get("gmail_url") or f"https://mail.google.com/mail/u/0/#all/{e.get('thread_id') or e.get('id')}"
+                for e in emails
+                if e.get("id")
+            }
+
+            def _attach_urls(items):
+                enriched = []
+                for it in items or []:
+                    copy = dict(it)
+                    mid = copy.get("message_id")
+                    if mid and mid in id_to_url:
+                        copy["gmail_url"] = id_to_url[mid]
+                    enriched.append(copy)
+                return enriched
+
             event_proposals = _create_proposals_from_summary_events(
                 ai_result.get("upcoming_events", []),
                 timezone=timezone,
@@ -525,9 +544,9 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
                 "filtered":        filtered + dropped,
                 "used_ai":         True,
                 "groups": {
-                    "needs_action":           ai_result.get("needs_action", []),
-                    "fyi":                    ai_result.get("fyi", []),
-                    "receipts_notifications": ai_result.get("receipts_notifications", []),
+                    "needs_action":           _attach_urls(ai_result.get("needs_action")),
+                    "fyi":                    _attach_urls(ai_result.get("fyi")),
+                    "receipts_notifications": _attach_urls(ai_result.get("receipts_notifications")),
                 },
                 "event_proposals": event_proposals,
                 "raw_emails":      emails,
