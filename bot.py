@@ -26,6 +26,7 @@ from habit_tracker import (
     mark_habit, get_habits_for_date,
     get_streak, streak_emoji,
     get_weekly_summary, get_monthly_progress, check_month_complete,
+    build_daily_habit_plan, schedule_habit_suggestion_item,
 )
 import db
 from routine_predictor import (
@@ -90,10 +91,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/checkmail     - Scan Gmail for calendar events now\n"
         "/mailsummary   - Summarize recent Gmail (e.g. /mailsummary 3d)\n\n"
         "HABIT COMMANDS\n"
-        "/addhabit      - Add a recurring habit\n"
+        "/addhabit      - Add a habit rule (e.g. Gym - 4 times a week)\n"
+        "/habitplan     - Check weekly habit targets & schedule free slots\n"
         "/setreward     - Set a monthly reward\n"
         "/removehabit   - Remove a habit\n"
-        "/habits        - View habits + streaks\n"
+        "/habits        - View habits, targets & streaks\n"
         "/habitcheck    - Log today's habits\n"
         "/weeklyhabits  - Weekly habit summary\n"
         "/monthlyhabits - Monthly progress + rewards\n\n"
@@ -387,20 +389,31 @@ async def cmd_siri_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_addhabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text(
-            "Usage: /addhabit <habit name>\n\n"
-            "Examples:\n/addhabit Exercise\n/addhabit Read 20 pages\n\n"
-            "Then use /setreward to add a monthly reward!"
+            "Usage: /addhabit <habit rule>\n\n"
+            "Examples:\n"
+            "/addhabit Gym - 4 times a week\n"
+            "/addhabit Read book 3 times a week\n"
+            "/addhabit VoiceTube oral English practicing 30 mins 4 times a week\n"
+            "/addhabit Gym | 4x/week | 60m | evening\n\n"
+            "Re-run /addhabit with the same name to update its target or duration!"
         )
         return
-    name = " ".join(context.args)
-    if add_habit(name):
+    raw = " ".join(context.args)
+    saved = add_habit(raw, update_if_exists=True)
+    if saved:
+        win_note = f" • {saved['preferred_window']}" if saved.get("preferred_window", "any") != "any" else ""
+        kw_note  = ", ".join(saved.get("keywords", [])[:4])
         await update.message.reply_text(
-            "Love it, " + NAME + "! Habit added: " + name + "\n\n"
-            "Want a monthly reward? Use:\n"
-            "/setreward " + name + " | your reward here"
+            f"🎯 Habit rule saved, {NAME}!\n\n"
+            f"Habit: {saved['name']}\n"
+            f"Target: {saved['weekly_target']}x / week • {saved['duration_mins']} mins{win_note}\n"
+            f"Calendar keywords: {kw_note}\n\n"
+            f"I'll track your weekly progress automatically (counting only ✅ completed events) "
+            f"and prompt you in the morning if you need to slot it in!\n\n"
+            f"Want a monthly reward? /setreward {saved['name']} | your reward"
         )
     else:
-        await update.message.reply_text("You already have a habit called '" + name + "', " + NAME + "!")
+        await update.message.reply_text("Couldn't save that habit rule, " + NAME + ".")
 
 
 # ── /setreward ────────────────────────────────────────────────────────────────
@@ -454,11 +467,12 @@ async def cmd_habits(update: Update, context: ContextTypes.DEFAULT_TYPE):
         done       = h.get("log", {}).get(today)
         check      = "✅" if done else ("⬜" if done is False else "❓")
         reward_tag = " 🎁" if h.get("reward") else ""
-        lines.append(check + " " + h["name"] + reward_tag + " - " + emoji + " " + str(s["current"]) + "d streak (best: " + str(s["best"]) + "d)")
+        rule_tag   = f" [{h.get('weekly_target', 7)}x/wk, {h.get('duration_mins', 60)}m]"
+        lines.append(check + " " + h["name"] + rule_tag + reward_tag + " - " + emoji + " " + str(s["current"]) + "d streak (best: " + str(s["best"]) + "d)")
 
     await update.message.reply_text(
         "Here are your habits, " + NAME + ":\n\n" + "\n".join(lines) + "\n\n"
-        "🎁 = has a monthly reward\nUse /habitcheck to log today"
+        "🎁 = has a monthly reward\nUse /habitplan to check weekly targets & schedule free slots"
     )
 
 
@@ -511,8 +525,9 @@ async def send_weekly_habit_summary(app, chat_id: int):
     rows = [NAME + "'s Weekly Habit Summary\n"]
     for name, data in habits.items():
         dots = ["🟢" if d is True else ("🔴" if d is False else "⚪") for d in data["days"]]
+        target_str = f"{data.get('done_count', 0)}/{data.get('weekly_target', 7)}"
         rows.append(streak_emoji(data["streak"]) + " " + name + (" 🎁" if data.get("reward") else ""))
-        rows.append(" ".join(dots) + "  " + str(int(data["rate"])) + "% - " + str(data["streak"]) + "d streak")
+        rows.append(" ".join(dots) + f"  {target_str} ({int(data['rate'])}%) - " + str(data["streak"]) + "d streak")
         rows.append("")
 
     rows.append("  ".join(day_labels))
@@ -838,6 +853,69 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ignore_email_proposal(proposal_id)
         await query.edit_message_text("❌ Ignored — email event will not be added.")
 
+    # ── Weekly habit target & unmarked past-event callbacks ───────────────────
+    elif query.data.startswith("hpast_done_"):
+        event_id = query.data.replace("hpast_done_", "")
+        try:
+            mark_task_complete(event_id, True)
+            await query.edit_message_text("✅ Marked as completed on Google Calendar! Your weekly count is updated.")
+        except Exception as e:
+            logger.error("Failed to mark past habit event done: %s", e)
+            await query.edit_message_text(f"Couldn't update Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("hpast_miss_"):
+        event_id = query.data.replace("hpast_miss_", "")
+        try:
+            mark_task_incomplete(event_id)
+            await query.edit_message_text("❌ Marked as missed on Google Calendar. Use /habitplan to reschedule if needed!")
+        except Exception as e:
+            logger.error("Failed to mark past habit event missed: %s", e)
+            await query.edit_message_text(f"Couldn't update Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("hplan_add_"):
+        parts = query.data.split("_")
+        suggestion_id = int(parts[2])
+        item_idx      = int(parts[3])
+        try:
+            added = schedule_habit_suggestion_item(suggestion_id, item_idx, get_timezone())
+            if not added:
+                await query.edit_message_text("This suggestion is no longer active.")
+                return
+            bundle = db.get_habit_suggestion(suggestion_id)
+            text, markup = _build_habit_suggestion_card(suggestion_id, bundle["items"])
+            await query.edit_message_text(text, reply_markup=markup)
+        except Exception as e:
+            logger.error("Failed to schedule habit suggestion: %s", e)
+            await query.edit_message_text(f"Failed to add habit to Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("hplan_all_"):
+        suggestion_id = int(query.data.replace("hplan_all_", ""))
+        bundle = db.get_habit_suggestion(suggestion_id)
+        if not bundle or bundle["status"] != "pending":
+            await query.edit_message_text("This suggestion is no longer active.")
+            return
+        added_names = []
+        try:
+            for idx, item in enumerate(bundle["items"]):
+                if not item.get("added"):
+                    res = schedule_habit_suggestion_item(suggestion_id, idx, get_timezone())
+                    if res:
+                        t_str = _format_time_slot(res.get("start_time"), res.get("end_time"))
+                        added_names.append(f"• {res['habit_name']} ({t_str})")
+            await query.edit_message_text(
+                f"✅ Added {len(added_names)} habit(s) to today's Google Calendar:\n\n"
+                + "\n".join(added_names)
+                + "\n\nLet's hit those weekly targets! 💪"
+            )
+        except Exception as e:
+            logger.error("Failed to schedule all habits: %s", e)
+            await query.edit_message_text(f"Failed to add habits to Google Calendar.\nError: {e}")
+
+    elif query.data.startswith("hplan_skip_"):
+        suggestion_id = int(query.data.replace("hplan_skip_", ""))
+        db.update_habit_suggestion_status(suggestion_id, "skipped")
+        await query.edit_message_text("⏭️ Skipped for today — run /habitplan anytime if you want to slot them in later.")
+
 
 # ── Morning Digest ────────────────────────────────────────────────────────────
 
@@ -875,6 +953,122 @@ async def send_morning_digest(app, chat_id: int):
             "Tip: Use /planweek to auto-predict your weekly routine so you don't have to type it every day!",
         )
     app.bot_data["waiting_for_tasks"] = True
+
+    # Also check weekly habit targets & flag unmarked past events
+    await send_habit_target_check(app, chat_id, silent_if_no_habits=True)
+
+
+# ── Weekly Habit Target Check & Free-Slot Scheduling (/habitplan) ─────────────
+
+def _build_habit_suggestion_card(suggestion_id: int, items: list[dict]):
+    remaining = [i for i in items if not i.get("added")]
+    lines = ["🎯 Add missing weekly habits to today's calendar?\n"]
+    keyboard = []
+    for idx, item in enumerate(items):
+        t_str = _format_time_slot(item.get("start_time"), item.get("end_time"))
+        if item.get("added"):
+            lines.append(f"✅ {item['habit_name']} ({t_str}) — Added!")
+        else:
+            urg = "🔴 " if item.get("urgent") else ""
+            lines.append(f"• {urg}{item['habit_name']} ({item['duration_mins']}m) → {t_str}")
+            keyboard.append([
+                InlineKeyboardButton(
+                    f"➕ {item['habit_name']} @ {t_str}"[:60],
+                    callback_data=f"hplan_add_{suggestion_id}_{idx}",
+                )
+            ])
+
+    if not remaining:
+        return "\n".join(lines) + "\n\nAll suggested habits added to today's calendar! 💪", None
+
+    if len(remaining) > 1:
+        keyboard.append([
+            InlineKeyboardButton(f"✅ Add All ({len(remaining)})", callback_data=f"hplan_all_{suggestion_id}"),
+            InlineKeyboardButton("⏭️ Not Today", callback_data=f"hplan_skip_{suggestion_id}"),
+        ])
+    else:
+        keyboard.append([
+            InlineKeyboardButton("⏭️ Not Today", callback_data=f"hplan_skip_{suggestion_id}")
+        ])
+    return "\n".join(lines), InlineKeyboardMarkup(keyboard)
+
+
+async def cmd_habitplan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Checking your weekly habit targets against Google Calendar...")
+    await send_habit_target_check(context.application, update.effective_chat.id, silent_if_no_habits=False)
+
+
+async def send_habit_target_check(app, chat_id: int, silent_if_no_habits: bool = True):
+    if not list_habits():
+        if not silent_if_no_habits:
+            await app.bot.send_message(
+                chat_id,
+                f"No habit rules set up yet, {NAME}!\n\n"
+                "Try:\n"
+                "/addhabit Gym - 4 times a week\n"
+                "/addhabit Read book 3 times a week\n"
+                "/addhabit VoiceTube oral English 30 mins 4 times a week",
+            )
+        return
+
+    try:
+        report = build_daily_habit_plan(get_timezone())
+    except Exception as e:
+        logger.error("Weekly habit target check failed: %s", e)
+        if not silent_if_no_habits:
+            await app.bot.send_message(chat_id, f"Couldn't check Google Calendar for weekly habits.\nError: {e}")
+        return
+
+    # 1. Pace overview message
+    days_left = report["days_left"]
+    lines = [f"🎯 Weekly Habit Targets ({days_left} day{'s' if days_left != 1 else ''} left this week):\n"]
+    for h in report["habits"]:
+        done   = h["completed"]
+        target = h["weekly_target"]
+        sched  = h["scheduled"]
+        rem    = h["remaining_needed"]
+        unconf = len(h["unconfirmed_past"])
+
+        if done >= target:
+            icon = "✅"
+            detail = "Target met! 🎉"
+        elif h["urgent"]:
+            icon = "🔴"
+            detail = f"{rem} still needed (schedule today!)"
+        elif rem > 0:
+            icon = "🟡"
+            detail = f"{rem} still unscheduled" + (f", {sched} scheduled" if sched else "")
+        else:
+            icon = "📅"
+            detail = f"{sched} scheduled ahead — on track"
+
+        unconf_note = f" ⚠️ {unconf} unmarked past" if unconf else ""
+        lines.append(f"{icon} {h['name']}: {done}/{target} done — {detail}{unconf_note}")
+
+    await app.bot.send_message(chat_id, "\n".join(lines))
+
+    # 2. Flag any past unmarked (🤖) events so completion counts stay accurate
+    for item in report.get("unconfirmed_past", []):
+        msg = (
+            f"⚠️ Unmarked Past Event ({item['date']})\n\n"
+            f"Event: {item['summary']}\n"
+            f"Matched habit: {item['habit_name']}\n\n"
+            f"It's still unmarked (not ✅), so it isn't counted toward your weekly target yet. Did you complete it?"
+        )
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Yes, mark done", callback_data=f"hpast_done_{item['event_id']}"),
+                InlineKeyboardButton("❌ No, mark missed", callback_data=f"hpast_miss_{item['event_id']}"),
+            ]
+        ])
+        await app.bot.send_message(chat_id, msg, reply_markup=markup)
+
+    # 3. Offer one-tap free-slot scheduling for habits behind target today
+    suggestions = report.get("suggestions") or []
+    suggestion_id = report.get("suggestion_id")
+    if suggestions and suggestion_id:
+        text, markup = _build_habit_suggestion_card(suggestion_id, suggestions)
+        await app.bot.send_message(chat_id, text, reply_markup=markup)
 
 
 # ── Weekly Routine Prediction (/planweek) ─────────────────────────────────────
@@ -1350,9 +1544,10 @@ BOT_COMMANDS = [
     BotCommand("routines",      "View saved weekly routines"),
     BotCommand("addroutine",    "Add a recurring routine anchor"),
     BotCommand("removeroutine", "Remove a saved routine by ID"),
-    BotCommand("habits",        "View habits & streaks"),
+    BotCommand("habits",        "View habits, targets & streaks"),
+    BotCommand("habitplan",     "Check weekly habit targets & schedule slots"),
     BotCommand("habitcheck",    "Log today's habits"),
-    BotCommand("addhabit",      "Add a recurring habit"),
+    BotCommand("addhabit",      "Add a habit rule (e.g. Gym - 4 times a week)"),
     BotCommand("setreward",     "Set a monthly reward for a habit"),
     BotCommand("removehabit",   "Remove a habit"),
     BotCommand("weeklyhabits",  "Weekly habit summary"),
@@ -1389,6 +1584,7 @@ def main():
     app.add_handler(CommandHandler("setreward",     cmd_setreward))
     app.add_handler(CommandHandler("removehabit",   cmd_removehabit))
     app.add_handler(CommandHandler("habits",        cmd_habits))
+    app.add_handler(CommandHandler("habitplan",     cmd_habitplan))
     app.add_handler(CommandHandler("habitcheck",    cmd_habitcheck))
     app.add_handler(CommandHandler("weeklyhabits",  cmd_weeklyhabits))
     app.add_handler(CommandHandler("monthlyhabits", cmd_monthlyhabits))

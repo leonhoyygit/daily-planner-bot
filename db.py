@@ -87,6 +87,32 @@ def init_db():
                 status     TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS habits (
+                key              TEXT PRIMARY KEY,
+                name             TEXT NOT NULL,
+                weekly_target    INTEGER NOT NULL DEFAULT 7,
+                duration_mins    INTEGER NOT NULL DEFAULT 60,
+                preferred_window TEXT NOT NULL DEFAULT 'any',
+                keywords_json    TEXT NOT NULL DEFAULT '[]',
+                reward           TEXT,
+                created          TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS habit_logs (
+                habit_key TEXT NOT NULL,
+                date      TEXT NOT NULL,
+                done      INTEGER NOT NULL,
+                PRIMARY KEY (habit_key, date)
+            );
+
+            CREATE TABLE IF NOT EXISTS habit_suggestions (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                date        TEXT NOT NULL,
+                items_json  TEXT NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'pending',
+                created_at  TEXT NOT NULL
+            );
             """
         )
 
@@ -266,4 +292,148 @@ def update_weekly_proposal_status(proposal_id: int, status: str):
         conn.execute(
             "UPDATE weekly_proposals SET status = ? WHERE id = ?",
             (status, proposal_id),
+        )
+
+
+# ── Habits & Logs ─────────────────────────────────────────────────────────────
+
+def upsert_habit(
+    key: str,
+    name: str,
+    weekly_target: int = 7,
+    duration_mins: int = 60,
+    preferred_window: str = "any",
+    keywords: list[str] | None = None,
+    reward: str | None = None,
+    created: str | None = None,
+):
+    init_db()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO habits (key, name, weekly_target, duration_mins, preferred_window, keywords_json, reward, created)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                name = excluded.name,
+                weekly_target = excluded.weekly_target,
+                duration_mins = excluded.duration_mins,
+                preferred_window = excluded.preferred_window,
+                keywords_json = excluded.keywords_json,
+                reward = COALESCE(excluded.reward, habits.reward)
+            """,
+            (
+                key,
+                name,
+                int(weekly_target),
+                int(duration_mins),
+                preferred_window or "any",
+                json.dumps(keywords or []),
+                reward,
+                created or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            ),
+        )
+
+
+def get_habit_row(key: str) -> dict | None:
+    init_db()
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM habits WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
+        return d
+
+
+def list_habit_rows() -> list[dict]:
+    init_db()
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM habits ORDER BY LOWER(name) ASC").fetchall()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
+            out.append(d)
+        return out
+
+
+def set_habit_reward_row(key: str, reward: str) -> bool:
+    init_db()
+    with _connect() as conn:
+        cur = conn.execute("UPDATE habits SET reward = ? WHERE key = ?", (reward, key))
+        return cur.rowcount > 0
+
+
+def delete_habit_row(key: str) -> bool:
+    init_db()
+    with _connect() as conn:
+        conn.execute("DELETE FROM habit_logs WHERE habit_key = ?", (key,))
+        cur = conn.execute("DELETE FROM habits WHERE key = ?", (key,))
+        return cur.rowcount > 0
+
+
+def set_habit_log(habit_key: str, date: str, done: bool):
+    init_db()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO habit_logs (habit_key, date, done) VALUES (?, ?, ?) "
+            "ON CONFLICT(habit_key, date) DO UPDATE SET done = excluded.done",
+            (habit_key, date, 1 if done else 0),
+        )
+
+
+def get_habit_logs(habit_key: str) -> dict[str, bool]:
+    init_db()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT date, done FROM habit_logs WHERE habit_key = ?", (habit_key,)
+        ).fetchall()
+        return {r["date"]: bool(r["done"]) for r in rows}
+
+
+# ── Habit Scheduling Suggestions ──────────────────────────────────────────────
+
+def save_habit_suggestion(date: str, items: list[dict]) -> int:
+    init_db()
+    with _connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO habit_suggestions (date, items_json, status, created_at) "
+            "VALUES (?, ?, 'pending', ?)",
+            (date, json.dumps(items), _now_iso()),
+        )
+        return cur.lastrowid
+
+
+def get_habit_suggestion(suggestion_id: int) -> dict | None:
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, date, items_json, status FROM habit_suggestions WHERE id = ?",
+            (suggestion_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "id":     row["id"],
+            "date":   row["date"],
+            "items":  json.loads(row["items_json"]),
+            "status": row["status"],
+        }
+
+
+def update_habit_suggestion_items(suggestion_id: int, items: list[dict]):
+    init_db()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE habit_suggestions SET items_json = ? WHERE id = ?",
+            (json.dumps(items), suggestion_id),
+        )
+
+
+def update_habit_suggestion_status(suggestion_id: int, status: str):
+    init_db()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE habit_suggestions SET status = ? WHERE id = ?",
+            (status, suggestion_id),
         )

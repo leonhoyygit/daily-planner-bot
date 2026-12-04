@@ -486,9 +486,9 @@ def delete_event_by_name(name: str, timezone: str = "Asia/Tokyo") -> str:
 # ── Range queries, structured creation & conflict checks ─────────────────────
 
 def strip_status_icons(summary: str) -> str:
-    """Remove bot status prefixes (🤖, ✅, ❌, 📧, 📝) from an event title."""
+    """Remove bot status prefixes (🤖, ✅, ❌, 📧, 📝, 🎯) from an event title."""
     cleaned = summary or ""
-    for prefix in ("✅ ", "❌ ", "🤖 ", "📧 ", "📝 ", "✅", "❌", "🤖", "📧", "📝"):
+    for prefix in ("✅ ", "❌ ", "🤖 ", "📧 ", "📝 ", "🎯 ", "✅", "❌", "🤖", "📧", "📝", "🎯"):
         cleaned = cleaned.replace(prefix, "")
     return cleaned.strip()
 
@@ -641,3 +641,119 @@ def has_similar_event(
             if overlap >= 0.7:
                 return True
     return False
+
+
+def find_free_slots(
+    date_str: str,
+    duration_mins: int = 60,
+    timezone: str = "Asia/Tokyo",
+    preferred_window: str = "any",
+    existing_events: list[dict] | None = None,
+    reserved_slots: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
+    """
+    Find non-overlapping open time slots of `duration_mins` on `date_str`
+    within waking hours (08:00–22:00), prioritized by `preferred_window`
+    ('morning' 08:00-12:00, 'afternoon' 12:00-18:00, 'evening' 18:00-22:00, or 'any').
+
+    Returns list of ('HH:MM', 'HH:MM') tuples.
+    """
+    tz   = pytz.timezone(timezone)
+    base = datetime.strptime(date_str, "%Y-%m-%d")
+
+    if existing_events is None:
+        day_start = tz.localize(base.replace(hour=0, minute=0, second=0, microsecond=0))
+        day_end   = tz.localize(base.replace(hour=23, minute=59, second=59, microsecond=0))
+        existing_events = get_events_in_range(day_start, day_end, timezone)
+
+    # Convert busy intervals into minutes since midnight [start_min, end_min]
+    busy = []
+    for ev in existing_events:
+        s = ev.get("start", {})
+        e = ev.get("end", {})
+        if "dateTime" not in s or "dateTime" not in e:
+            continue
+        s_dt = datetime.fromisoformat(s["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        e_dt = datetime.fromisoformat(e["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        if s_dt.strftime("%Y-%m-%d") != date_str and e_dt.strftime("%Y-%m-%d") != date_str:
+            continue
+        s_min = max(0, s_dt.hour * 60 + s_dt.minute) if s_dt.strftime("%Y-%m-%d") == date_str else 0
+        e_min = min(24 * 60, e_dt.hour * 60 + e_dt.minute) if e_dt.strftime("%Y-%m-%d") == date_str else 24 * 60
+        if e_min > s_min:
+            busy.append((s_min, e_min))
+
+    for rs, re_ in (reserved_slots or []):
+        sh, sm = map(int, rs.split(":"))
+        eh, em = map(int, re_.split(":"))
+        busy.append((sh * 60 + sm, eh * 60 + em))
+
+    # Merge overlapping busy intervals
+    busy.sort()
+    merged = []
+    for s_m, e_m in busy:
+        if merged and s_m <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_m))
+        else:
+            merged.append((s_m, e_m))
+
+    # If date_str is today, don't suggest slots in the past (round up to next 30-min mark)
+    now = datetime.now(tz)
+    min_start = 8 * 60  # 08:00
+    if now.strftime("%Y-%m-%d") == date_str:
+        now_mins = now.hour * 60 + now.minute + 15
+        min_start = max(min_start, ((now_mins + 29) // 30) * 30)
+
+    day_limit = 22 * 60  # 22:00
+    # Compute free gaps inside [min_start, day_limit]
+    gaps = []
+    cursor = min_start
+    for s_m, e_m in merged:
+        if e_m <= cursor:
+            continue
+        if s_m > cursor:
+            gaps.append((cursor, min(s_m, day_limit)))
+        cursor = max(cursor, e_m)
+        if cursor >= day_limit:
+            break
+    if cursor < day_limit:
+        gaps.append((cursor, day_limit))
+
+    # Preferred time windows in minutes
+    window_ranges = {
+        "morning":   (8 * 60, 12 * 60),
+        "afternoon": (12 * 60, 18 * 60),
+        "evening":   (18 * 60, 22 * 60),
+    }
+
+    candidates = []
+    for g_start, g_end in gaps:
+        # Snap start to 30-minute boundaries for clean calendar slots
+        slot_start = ((g_start + 29) // 30) * 30
+        if slot_start + duration_mins <= g_end:
+            candidates.append((slot_start, slot_start + duration_mins))
+        # Also consider preferred window start inside a large gap (e.g. evening 18:30)
+        if preferred_window in window_ranges:
+            w_s, w_e = window_ranges[preferred_window]
+            pref_start = max(slot_start, w_s)
+            if pref_start + duration_mins <= min(g_end, w_e) and (pref_start, pref_start + duration_mins) not in candidates:
+                candidates.append((pref_start, pref_start + duration_mins))
+
+    def _score(slot):
+        s_m, e_m = slot
+        if preferred_window in window_ranges:
+            w_s, w_e = window_ranges[preferred_window]
+            if w_s <= s_m and e_m <= w_e:
+                return (0, s_m)
+            return (1, abs(s_m - w_s))
+        # Default preference: evening (18:00-21:00), lunch (12:00-13:30), morning (08:30-11:00)
+        if 18 * 60 <= s_m <= 20 * 60 + 30:
+            return (0, s_m)
+        if 12 * 60 <= s_m <= 13 * 60:
+            return (1, s_m)
+        return (2, s_m)
+
+    candidates.sort(key=_score)
+    return [
+        (f"{s_m // 60:02d}:{s_m % 60:02d}", f"{e_m // 60:02d}:{e_m % 60:02d}")
+        for s_m, e_m in candidates[:5]
+    ]
