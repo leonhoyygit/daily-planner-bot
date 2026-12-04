@@ -413,6 +413,7 @@ def fetch_emails_for_summary(hours: int = 12, max_messages: int = 40) -> dict:
 
         body_text, _ = extract_email_content(payload)
         emails.append({
+            "id":      msg_meta["id"],
             "sender":  headers.get("from", "Unknown Sender"),
             "subject": subject,
             "date":    headers.get("date", ""),
@@ -422,24 +423,78 @@ def fetch_emails_for_summary(hours: int = 12, max_messages: int = 40) -> dict:
     return {"emails": emails, "filtered": filtered}
 
 
+def _create_proposals_from_summary_events(upcoming_events: list[dict], timezone: str) -> list[dict]:
+    """
+    Validate upcoming events spotted during an email summary, skip past/already-handled/duplicate
+    events, check calendar conflicts, and persist pending proposals in SQLite for Telegram confirmation.
+    """
+    import pytz
+
+    today_str = datetime.now(pytz.timezone(timezone)).strftime("%Y-%m-%d")
+    proposals = []
+
+    for ev in upcoming_events or []:
+        date_str = ev.get("date")
+        title = (ev.get("title") or "").strip()
+        if not title or not _valid_iso_date(date_str) or date_str < today_str:
+            continue
+
+        msg_id = (ev.get("message_id") or "").strip()
+        if msg_id and db.is_email_processed(msg_id):
+            continue
+
+        start_time = _valid_hhmm(ev.get("start_time"))
+        end_time   = _valid_hhmm(ev.get("end_time"))
+        location   = ev.get("location")
+        sender     = ev.get("sender", "Unknown")
+        subject    = ev.get("subject", title)
+
+        # Skip if an equivalent event is already on Google Calendar
+        try:
+            if has_similar_event(title, date_str, start_time, timezone):
+                if msg_id:
+                    db.mark_email_processed(msg_id, "duplicate", subject=subject)
+                continue
+            conflicts_raw = find_conflicts(date_str, start_time, end_time, timezone)
+            conflict_names = [strip_status_icons(c.get("summary", "Busy")) for c in conflicts_raw]
+        except Exception as e:
+            logger.warning("Calendar check skipped for summary event '%s': %s", title, e)
+            conflict_names = []
+
+        description = (
+            f"Added from Gmail Summary by Daily Planner Bot\n"
+            f"From: {sender}\n"
+            f"Subject: {subject}"
+        )
+        event_payload = {
+            "title":       title,
+            "date":        date_str,
+            "start_time":  start_time,
+            "end_time":    end_time,
+            "location":    location,
+            "description": description,
+            "sender":      sender,
+            "subject":     subject,
+        }
+        proposal_key = msg_id or f"summary_{date_str}_{title[:30]}"
+        proposal_id = db.save_email_proposal(proposal_key, event_payload)
+        if msg_id:
+            db.mark_email_processed(msg_id, "pending", subject=subject)
+
+        proposals.append({
+            "proposal_id": proposal_id,
+            **event_payload,
+            "conflicts":   conflict_names,
+        })
+
+    return proposals
+
+
 def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messages: int = 40) -> dict:
     """
     Fetch recent inbox emails, filter out scam/marketing/bulk mail, and summarize
     into grouped categories via Gemini (with a plain-list fallback if AI fails).
-
-    Returns:
-      {
-        "hours": int,
-        "total_fetched": int,
-        "filtered": int,
-        "used_ai": bool,
-        "groups": {
-          "needs_action": [{"sender", "summary"}],
-          "fyi": [{"sender", "summary"}],
-          "receipts_notifications": [{"sender", "summary"}],
-        },
-        "raw_emails": [...],
-      }
+    Also returns pending `event_proposals` for any upcoming events spotted in the summary.
     """
     fetched = fetch_emails_for_summary(hours=hours, max_messages=max_messages)
     emails = fetched["emails"]
@@ -447,38 +502,45 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
 
     if not emails:
         return {
-            "hours":         hours,
-            "total_fetched": 0,
-            "filtered":      filtered,
-            "used_ai":       False,
-            "groups":        {"needs_action": [], "fyi": [], "receipts_notifications": []},
-            "raw_emails":    [],
+            "hours":           hours,
+            "total_fetched":   0,
+            "filtered":        filtered,
+            "used_ai":         False,
+            "groups":          {"needs_action": [], "fyi": [], "receipts_notifications": []},
+            "event_proposals": [],
+            "raw_emails":      [],
         }
 
     if ai_client.is_ai_configured():
         try:
             ai_result = ai_client.summarize_emails(emails, timezone=timezone)
             dropped = int(ai_result.get("dropped_spam_or_marketing", 0) or 0)
+            event_proposals = _create_proposals_from_summary_events(
+                ai_result.get("upcoming_events", []),
+                timezone=timezone,
+            )
             return {
-                "hours":         hours,
-                "total_fetched": len(emails),
-                "filtered":      filtered + dropped,
-                "used_ai":       True,
+                "hours":           hours,
+                "total_fetched":   len(emails),
+                "filtered":        filtered + dropped,
+                "used_ai":         True,
                 "groups": {
                     "needs_action":           ai_result.get("needs_action", []),
                     "fyi":                    ai_result.get("fyi", []),
                     "receipts_notifications": ai_result.get("receipts_notifications", []),
                 },
-                "raw_emails": emails,
+                "event_proposals": event_proposals,
+                "raw_emails":      emails,
             }
         except Exception as e:
             logger.warning("Gemini email digest failed, falling back to plain list: %s", e)
 
     return {
-        "hours":         hours,
-        "total_fetched": len(emails),
-        "filtered":      filtered,
-        "used_ai":       False,
-        "groups":        {"needs_action": [], "fyi": [], "receipts_notifications": []},
-        "raw_emails":    emails,
+        "hours":           hours,
+        "total_fetched":   len(emails),
+        "filtered":        filtered,
+        "used_ai":         False,
+        "groups":          {"needs_action": [], "fyi": [], "receipts_notifications": []},
+        "event_proposals": [],
+        "raw_emails":      emails,
     }

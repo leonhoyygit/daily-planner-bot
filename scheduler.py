@@ -26,7 +26,12 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
     async def daily_email_scan():
         from bot import run_email_scan_and_notify
         await run_email_scan_and_notify(app, chat_id, silent_if_empty=True)
-        logger.info("Daily Gmail scan completed.")
+        logger.info("Daily Gmail scan (8:15am) completed.")
+
+    async def noon_email_scan():
+        from bot import run_email_scan_and_notify
+        await run_email_scan_and_notify(app, chat_id, silent_if_empty=True)
+        logger.info("Noon Gmail scan (12:00pm) completed.")
 
     async def morning_prompt():
         from bot import send_morning_digest
@@ -59,6 +64,7 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
     scheduler.add_job(morning_email_summary, CronTrigger(hour=8,  minute=0,  timezone=tz), id="email_summary_am")
     scheduler.add_job(daily_email_scan,      CronTrigger(hour=8,  minute=15, timezone=tz), id="daily_email")
     scheduler.add_job(morning_prompt,        CronTrigger(hour=8,  minute=30, timezone=tz), id="morning")
+    scheduler.add_job(noon_email_scan,       CronTrigger(hour=12, minute=0,  timezone=tz), id="noon_email")
     scheduler.add_job(evening_email_summary, CronTrigger(hour=19, minute=0,  timezone=tz), id="email_summary_pm")
     scheduler.add_job(evening_review,        CronTrigger(hour=21, minute=0,  timezone=tz), id="evening")
     scheduler.add_job(weekly_summary,        CronTrigger(day_of_week="sun", hour=20, minute=0,  timezone=tz), id="weekly")
@@ -68,6 +74,6 @@ def setup_scheduler(app, chat_id: int, timezone: str = "Asia/Tokyo"):
     scheduler.start()
     logger.info(
         "Scheduler started (" + timezone + "): "
-        "mail summary 8am & 7pm, event scan 8:15am, morning 8:30am, evening 9pm, weekly Sun 8pm/8:30pm"
+        "mail summary 8am & 7pm, event scan 8:15am & 12pm, morning 8:30am, evening 9pm, weekly Sun 8pm/8:30pm"
     )
     return scheduler

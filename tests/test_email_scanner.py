@@ -185,6 +185,61 @@ class TestEmailScanner(unittest.TestCase):
         self.assertEqual(len(fallback["raw_emails"]), 2)
         self.assertEqual(fallback["filtered"], 3)
 
+    @patch("email_scanner.find_conflicts", return_value=[])
+    @patch("email_scanner.has_similar_event", return_value=False)
+    @patch("email_scanner.ai_client.is_ai_configured", return_value=True)
+    @patch("email_scanner.ai_client.summarize_emails")
+    @patch("email_scanner.fetch_emails_for_summary")
+    def test_build_email_digest_creates_upcoming_event_proposals(
+        self, mock_fetch, mock_summarize, mock_ai_cfg, mock_similar, mock_conflicts
+    ):
+        mock_fetch.return_value = {
+            "emails": [
+                {"id": "ev_msg_1", "sender": "Dr. Chan", "subject": "Dentist", "date": "Fri", "body": "See you 2099-05-10 at 15:00"},
+                {"id": "ev_msg_old", "sender": "Old", "subject": "Past", "date": "Fri", "body": "Met on 2020-01-01"},
+            ],
+            "filtered": 0,
+        }
+        mock_summarize.return_value = {
+            "needs_action": [],
+            "fyi": [{"sender": "Dr. Chan", "summary": "Dentist appointment on 2099-05-10 15:00"}],
+            "receipts_notifications": [],
+            "upcoming_events": [
+                {
+                    "message_id": "ev_msg_1",
+                    "title": "Dentist Appointment",
+                    "date": "2099-05-10",
+                    "start_time": "15:00",
+                    "end_time": "16:00",
+                    "location": "Central",
+                    "sender": "Dr. Chan",
+                    "subject": "Dentist",
+                },
+                {
+                    "message_id": "ev_msg_old",
+                    "title": "Old Meeting",
+                    "date": "2020-01-01",
+                    "start_time": "10:00",
+                    "end_time": "11:00",
+                    "location": None,
+                    "sender": "Old",
+                    "subject": "Past",
+                },
+            ],
+            "dropped_spam_or_marketing": 0,
+        }
+
+        digest = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
+        self.assertEqual(len(digest["event_proposals"]), 1)
+        prop = digest["event_proposals"][0]
+        self.assertEqual(prop["title"], "Dentist Appointment")
+        self.assertEqual(prop["date"], "2099-05-10")
+        self.assertIsNotNone(db.get_email_proposal(prop["proposal_id"]))
+
+        # Re-running should not ask again for ev_msg_1 since it is now marked processed
+        digest2 = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
+        self.assertEqual(len(digest2["event_proposals"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

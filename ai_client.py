@@ -241,14 +241,21 @@ def summarize_emails(emails: list[dict], timezone: str = "Asia/Tokyo") -> dict:
       - needs_action
       - fyi
       - receipts_notifications
+      - upcoming_events (concrete future events with date/time to ask user about)
     while aggressively dropping any remaining scam, phishing, spam, or marketing emails.
     """
+    from datetime import datetime
+    import pytz
+
+    today_str = datetime.now(pytz.timezone(timezone)).strftime("%Y-%m-%d")
+
     compact_emails = [
         {
-            "sender":  (e.get("sender") or "Unknown")[:100],
-            "subject": (e.get("subject") or "(No Subject)")[:150],
-            "date":    (e.get("date") or "")[:60],
-            "snippet": (e.get("body") or "")[:600],
+            "message_id": e.get("id", ""),
+            "sender":     (e.get("sender") or "Unknown")[:100],
+            "subject":    (e.get("subject") or "(No Subject)")[:150],
+            "date":       (e.get("date") or "")[:60],
+            "snippet":    (e.get("body") or "")[:600],
         }
         for e in emails[:35]
     ]
@@ -256,6 +263,7 @@ def summarize_emails(emails: list[dict], timezone: str = "Asia/Tokyo") -> dict:
     prompt = f"""You are a personal executive assistant summarizing the user's recent Gmail inbox.
 
 User timezone: {timezone}
+Today's date: {today_str}
 
 Rules:
 1. AGGRESSIVELY EXCLUDE any scam, phishing, spam, cold sales outreach, newsletters, promotional/marketing offers, or social notifications. Count how many you excluded in `dropped_spam_or_marketing`.
@@ -265,6 +273,7 @@ Rules:
    - `receipts_notifications`: order receipts, bank/card alerts, login/security alerts, calendar confirmations.
 3. Write ONE concise, clear line per email (max 100 chars) in `summary` — include key dates, amounts, or action needed.
 4. Keep `sender` short and human-readable (e.g. "Cathay Pacific", "Alex Chen", "HSBC" instead of raw email headers).
+5. ALSO check if any legitimate email mentions an UPCOMING event (date >= {today_str}) with a concrete date (and time if given) — such as a meeting, appointment, flight, reservation, dinner, interview, webinar, or deadline. List those in `upcoming_events` so the bot can ask the user whether to add them to Google Calendar.
 
 Emails:
 {json.dumps(compact_emails, indent=2)}
@@ -274,6 +283,18 @@ Return ONLY valid JSON with this exact schema:
   "needs_action": [{{"sender": "Short Name", "summary": "One-line summary"}}],
   "fyi": [{{"sender": "Short Name", "summary": "One-line summary"}}],
   "receipts_notifications": [{{"sender": "Short Name", "summary": "One-line summary"}}],
+  "upcoming_events": [
+    {{
+      "message_id": "matching message_id from input",
+      "title": "Concise calendar title (max 60 chars)",
+      "date": "YYYY-MM-DD",
+      "start_time": "HH:MM (24h) or null if all-day",
+      "end_time": "HH:MM (24h) or null",
+      "location": "Location or null",
+      "sender": "Short Name",
+      "subject": "Email subject"
+    }}
+  ],
   "dropped_spam_or_marketing": 0
 }}
 """
@@ -292,9 +313,29 @@ Return ONLY valid JSON with this exact schema:
                 out.append({"sender": sender, "summary": summary})
         return out
 
+    clean_events = []
+    for ev in result.get("upcoming_events") or []:
+        if not isinstance(ev, dict):
+            continue
+        title = (ev.get("title") or "").strip()[:80]
+        date_str = ev.get("date")
+        if not title or not date_str:
+            continue
+        clean_events.append({
+            "message_id": (ev.get("message_id") or "").strip(),
+            "title":      title,
+            "date":       date_str,
+            "start_time": ev.get("start_time") or None,
+            "end_time":   ev.get("end_time") or None,
+            "location":   ev.get("location") or None,
+            "sender":     (ev.get("sender") or "Unknown").strip()[:60],
+            "subject":    (ev.get("subject") or "").strip()[:120],
+        })
+
     return {
         "needs_action":              _clean_list(result.get("needs_action")),
         "fyi":                       _clean_list(result.get("fyi")),
         "receipts_notifications":    _clean_list(result.get("receipts_notifications")),
+        "upcoming_events":           clean_events,
         "dropped_spam_or_marketing": int(result.get("dropped_spam_or_marketing", 0) or 0),
     }

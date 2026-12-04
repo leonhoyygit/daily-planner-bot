@@ -1179,6 +1179,26 @@ async def send_email_summary(
     msg = _format_email_digest_message(digest, label=label)
     await app.bot.send_message(chat_id, msg)
 
+    for prop in digest.get("event_proposals", []):
+        t_str = _format_time_slot(prop.get("start_time"), prop.get("end_time"))
+        loc   = f"\n📍 {prop['location']}" if prop.get("location") else ""
+        warn  = f"\n⚠️ Overlaps with: {', '.join(prop['conflicts'])}" if prop.get("conflicts") else ""
+        card  = (
+            f"📅 Upcoming Event Found in Your Emails\n\n"
+            f"Title: {prop['title']}\n"
+            f"When: {prop['date']} ({t_str}){loc}\n"
+            f"From: {prop['sender']}\n"
+            f"Subject: {prop['subject']}{warn}\n\n"
+            f"Add this to your Google Calendar?"
+        )
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Add to Calendar", callback_data=f"mail_add_{prop['proposal_id']}"),
+                InlineKeyboardButton("❌ Ignore", callback_data=f"mail_ignore_{prop['proposal_id']}"),
+            ]
+        ])
+        await app.bot.send_message(chat_id, card, reply_markup=markup)
+
 
 # ── Explicit Routines (/routines, /addroutine, /removeroutine) ────────────────
 
