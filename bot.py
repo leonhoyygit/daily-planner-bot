@@ -222,6 +222,7 @@ def _looks_like_nl_command(text: str) -> bool:
 
 async def _execute_nl_command(
     update: Update,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
     text: str | None = None,
     audio_bytes: bytes | None = None,
     audio_mime: str = "audio/ogg",
@@ -263,6 +264,7 @@ async def _execute_nl_command(
     header = f"🎙️ Heard: \"{transcript}\"\n\n" if audio_bytes and transcript else ""
     results = []
     gmail_question = None
+    mail_summary_hours = None
 
     for act in actions:
         atype = (act.get("type") or "").lower()
@@ -310,6 +312,10 @@ async def _execute_nl_command(
                 delete_event(eid)
                 results.append(f"🗑️ Cancelled: {act.get('title') or 'Event'}")
 
+            elif atype == "mail_summary":
+                h = act.get("hours")
+                mail_summary_hours = max(1, min(168, int(h))) if h else 24
+
             elif atype == "ask_gmail":
                 gmail_question = (act.get("question") or transcript or text or "").strip()
 
@@ -319,6 +325,18 @@ async def _execute_nl_command(
         except Exception as e:
             logger.error("Failed executing NL action %s: %s", atype, e)
             results.append(f"⚠️ Couldn't complete '{atype}': {e}")
+
+    if mail_summary_hours is not None and context is not None:
+        if header:
+            await update.message.reply_text(header.strip())
+        await send_email_summary(
+            context.application,
+            update.effective_chat.id,
+            hours=mail_summary_hours,
+            label=None,
+            silent_if_empty=False,
+        )
+        return
 
     if gmail_question:
         if header:
@@ -369,7 +387,7 @@ async def receive_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Couldn't download that voice note — please try again!")
         return
 
-    await _execute_nl_command(update, audio_bytes=bytes(data), audio_mime=mime)
+    await _execute_nl_command(update, context=context, audio_bytes=bytes(data), audio_mime=mime)
 
 
 async def receive_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -380,7 +398,7 @@ async def receive_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Route conversational edits, reschedules, cancellations, and questions to Gemini
     if ai_client.is_ai_configured() and _looks_like_nl_command(raw_text):
         context.user_data["waiting_for_tasks"] = False
-        await _execute_nl_command(update, text=raw_text)
+        await _execute_nl_command(update, context=context, text=raw_text)
         return
 
     lines = [l.strip() for l in raw_text.split("\n") if l.strip()]

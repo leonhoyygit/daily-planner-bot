@@ -465,15 +465,16 @@ Rules:
    - When rescheduling only the time (e.g. "move Playtime with Andrea to 8pm"), keep the event's existing `date` and leave `end_time` null so the original duration is preserved (unless the user gave an explicit end time).
 3. For `add`, provide `title`, `date` (YYYY-MM-DD), `start_time` (24h HH:MM or null for all-day), `end_time` (24h HH:MM or null for default 1h), and optional `location`.
 4. If the user is asking about their schedule (e.g. "What do I have Friday?", "Am I free tomorrow at 3pm?"), return `actions: [{{"type": "query"}}]` and put the clear, concise answer in `reply`.
-5. If the user is asking about their Gmail/emails (e.g. "Check my email for my flight", "Did Joyful World reply?"), return `actions: [{{"type": "ask_gmail", "question": "..."}}]`.
-6. A single message/voice note can contain MULTIPLE actions (e.g., cancel dentist AND add lunch).
+5. If the user wants a general summary of their recent Gmail inbox (e.g. "Check my Gmail and summarize today's emails", "Summarize my emails from the last 3 days"), return `actions: [{{"type": "mail_summary", "hours": 24}}]` (use `hours`: 24 for today, 72 for 3 days, etc.).
+6. If the user is asking a SPECIFIC question about a particular email/sender/topic (e.g. "Search for the Joyful World email and tell me the deadline", "What is my Cathay booking reference?"), return `actions: [{{"type": "ask_gmail", "question": "..."}}]`.
+7. A single message/voice note can contain MULTIPLE actions (e.g., cancel dentist AND add lunch).
 
 Return ONLY valid JSON with this exact schema:
 {{
   "transcript": "Exact text or transcription of the voice note",
   "actions": [
     {{
-      "type": "add | reschedule | delete | query | ask_gmail",
+      "type": "add | reschedule | delete | query | mail_summary | ask_gmail",
       "event_id": "existing event_id for reschedule/delete, else null",
       "title": "event title or null",
       "new_title": "only if user wants to rename an event, else null",
@@ -481,6 +482,7 @@ Return ONLY valid JSON with this exact schema:
       "start_time": "HH:MM (24h) or null",
       "end_time": "HH:MM (24h) or null",
       "location": "location or null",
+      "hours": "integer hours for mail_summary only (e.g. 24), else null",
       "question": "for ask_gmail only, else null"
     }}
   ],

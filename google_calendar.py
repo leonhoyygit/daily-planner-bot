@@ -307,7 +307,7 @@ def get_google_credentials(scopes: list[str] | None = None):
 
 
 def get_calendar_service():
-    creds = get_google_credentials(["https://www.googleapis.com/auth/calendar"])
+    creds = get_google_credentials(SCOPES)
     return build("calendar", "v3", credentials=creds)
 
 
