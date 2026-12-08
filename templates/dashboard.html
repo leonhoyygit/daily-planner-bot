@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Stride — Weekly Progress</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #0b0f17);
+      --card: var(--tg-theme-secondary-bg-color, #141a26);
+      --card-border: rgba(255, 255, 255, 0.08);
+      --text: var(--tg-theme-text-color, #f4f7fb);
+      --muted: var(--tg-theme-hint-color, #8b95a7);
+      --accent: #34d399;
+      --accent-2: #38bdf8;
+      --danger: #fb7185;
+      --warn: #fbbf24;
+      --upcoming: rgba(148, 163, 184, 0.35);
+      --radius: 18px;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --card-border: rgba(15, 23, 42, 0.08);
+        --upcoming: rgba(100, 116, 139, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      padding: 16px 16px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 520px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 2px;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .title-group .subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .week-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 999px;
+      padding: 4px;
+    }
+
+    .icon-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    .icon-btn:active {
+      transform: scale(0.92);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .week-pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 0 6px;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .card-meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Hero Ring Card */
+    .hero {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.12), rgba(56, 189, 248, 0.08)), var(--card);
+    }
+
+    .ring-wrap {
+      position: relative;
+      width: 108px;
+      height: 108px;
+      flex-shrink: 0;
+    }
+
+    .ring-svg {
+      width: 108px;
+      height: 108px;
+      transform: rotate(-90deg);
+    }
+
+    .ring-bg {
+      fill: none;
+      stroke: rgba(148, 163, 184, 0.18);
+      stroke-width: 10;
+    }
+
+    .ring-fg {
+      fill: none;
+      stroke: url(#ringGrad);
+      stroke-width: 10;
+      stroke-linecap: round;
+      stroke-dasharray: 289;
+      stroke-dashoffset: 289;
+      transition: stroke-dashoffset 0.8s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .ring-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .ring-pct {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1;
+    }
+
+    .ring-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .hero-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .motivation {
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.35;
+      margin-bottom: 12px;
+    }
+
+    .kpi-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .kpi {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 8px 6px;
+      text-align: center;
+    }
+
+    .kpi-val {
+      font-size: 18px;
+      font-weight: 800;
+      line-height: 1.1;
+    }
+
+    .kpi-lbl {
+      font-size: 10px;
+      color: var(--muted);
+      margin-top: 3px;
+      font-weight: 500;
+    }
+
+    .c-done { color: var(--accent); }
+    .c-missed { color: var(--danger); }
+    .c-upcoming { color: var(--accent-2); }
+    .c-warn { color: var(--warn); }
+
+    /* Unmarked alert */
+    .alert-card {
+      border-color: rgba(251, 191, 36, 0.35);
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.1), transparent), var(--card);
+    }
+
+    .unmarked-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .unmarked-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--card-border);
+    }
+
+    .task-meta {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .task-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .task-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .action-btns {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .pill-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      border: 1px solid var(--card-border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: transform 0.1s ease, background 0.15s ease;
+    }
+
+    .pill-btn:active { transform: scale(0.9); }
+    .pill-btn.done-btn { color: var(--accent); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.12); }
+    .pill-btn.miss-btn { color: var(--danger); border-color: rgba(251, 113, 133, 0.35); background: rgba(251, 113, 133, 0.12); }
+
+    /* Bar Chart */
+    .chart {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 8px;
+      align-items: end;
+      height: 124px;
+      padding-top: 10px;
+    }
+
+    .bar-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      padding: 6px 2px;
+      border-radius: 12px;
+      transition: background 0.15s ease;
+    }
+
+    .bar-col.selected {
+      background: rgba(56, 189, 248, 0.14);
+      outline: 1px solid rgba(56, 189, 248, 0.4);
+    }
+
+    .bar-stack {
+      width: 18px;
+      height: 78px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.1);
+      display: flex;
+      flex-direction: column-reverse;
+      overflow: hidden;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg {
+      width: 100%;
+      border-radius: 999px;
+      transition: height 0.4s ease;
+    }
+    .seg-done { background: var(--accent); }
+    .seg-missed { background: var(--danger); }
+    .seg-unmarked { background: var(--warn); }
+    .seg-upcoming { background: var(--upcoming); }
+
+    .bar-day {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .bar-col.is-today .bar-day {
+      color: var(--accent-2);
+      font-weight: 800;
+    }
+
+    .day-detail {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--card-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .day-detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 2px;
+    }
+
+    .task-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--card-border);
+    }
+
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot-done { background: var(--accent); box-shadow: 0 0 8px rgba(52, 211, 153, 0.6); }
+    .dot-missed { background: var(--danger); }
+    .dot-unmarked { background: var(--warn); }
+    .dot-upcoming { background: var(--accent-2); }
+
+    /* Habits */
+    .habit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .habit-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .habit-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .habit-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .badge-urgent {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(251, 113, 133, 0.16);
+      color: var(--danger);
+    }
+
+    .progress-track {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.5s ease;
+    }
+
+    /* Add Habit form */
+    .add-toggle {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-2);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 999px;
+      padding: 5px 11px;
+      cursor: pointer;
+    }
+
+    .habit-form {
+      display: none;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--card-border);
+      gap: 8px;
+      flex-direction: column;
+    }
+
+    .habit-form.open { display: flex; }
+
+    .habit-input {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 12px;
+      border: 1px solid var(--card-border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+
+    .habit-input:focus {
+      border-color: var(--accent-2);
+    }
+
+    .submit-btn {
+      padding: 11px;
+      border-radius: 12px;
+      border: none;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #06131c;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    .empty-state {
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 10px 4px;
+    }
+
+    .error-banner {
+      display: none;
+      padding: 14px;
+      border-radius: 14px;
+      background: rgba(251, 113, 133, 0.15);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      color: var(--danger);
+      font-size: 13px;
+      text-align: center;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: #1e293b;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 24px rgba(0,0,0,0.35);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.25s ease;
+      z-index: 99;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .loading-pulse {
+      opacity: 0.55;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container" id="appRoot">
+    <div class="header">
+      <div class="title-group">
+        <h1>Hi {{ user_name }}</h1>
+        <div class="subtitle" id="weekLabel">Loading week...</div>
+      </div>
+      <div class="week-nav">
+        <button class="icon-btn" id="prevWeek" aria-label="Previous week">‹</button>
+        <span class="week-pill" id="weekTag">This Week</span>
+        <button class="icon-btn" id="nextWeek" aria-label="Next week">›</button>
+      </div>
+    </div>
+
+    <div class="error-banner" id="errorBanner"></div>
+
+    <!-- Hero Score Card -->
+    <div class="card hero">
+      <div class="ring-wrap">
+        <svg class="ring-svg" viewBox="0 0 108 108">
+          <defs>
+            <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#34d399" />
+              <stop offset="100%" stop-color="#38bdf8" />
+            </linearGradient>
+          </defs>
+          <circle class="ring-bg" cx="54" cy="54" r="46" />
+          <circle class="ring-fg" id="ringFg" cx="54" cy="54" r="46" />
+        </svg>
+        <div class="ring-center">
+          <div class="ring-pct" id="ringPct">0%</div>
+          <div class="ring-label">Done</div>
+        </div>
+      </div>
+
+      <div class="hero-info">
+        <div class="motivation" id="motivationText">Syncing your weekly progress...</div>
+        <div class="kpi-row">
+          <div class="kpi">
+            <div class="kpi-val c-done" id="kpiDone">0</div>
+            <div class="kpi-lbl">Done</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val c-missed" id="kpiMissed">0</div>
+            <div class="kpi-lbl">Missed</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-val c-upcoming" id="kpiUpcoming">0</div>
+            <div class="kpi-lbl">Left</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Unmarked Past Tasks Callout -->
+    <div class="card alert-card" id="unmarkedCard" style="display:none;">
+      <div class="card-header">
+        <div class="card-title">⚠️ Unmarked Past Tasks</div>
+        <div class="card-meta" id="unmarkedCount">0</div>
+      </div>
+      <div class="unmarked-list" id="unmarkedList"></div>
+    </div>
+
+    <!-- Weekly Mon-Sun Chart + Interactive Day List -->
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">📊 Daily Breakdown</div>
+        <div class="card-meta">Tap any day</div>
+      </div>
+      <div class="chart" id="barChart"></div>
+      <div class="day-detail" id="dayDetail"></div>
+    </div>
+
+    <!-- Weekly Habit Targets -->
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">🎯 Weekly Habit Targets</div>
+        <button class="add-toggle" id="toggleHabitForm">+ Add Habit</button>
+      </div>
+      <div class="habit-list" id="habitList"></div>
+      <form class="habit-form" id="habitForm">
+        <input
+          type="text"
+          class="habit-input"
+          id="habitRuleInput"
+          placeholder="e.g. Gym - 4 times a week"
+          required
+        />
+        <button type="submit" class="submit-btn">Save Habit Rule</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const initData = (tg && tg.initData) || "";
+    let weekOffset = 0;
+    let currentData = null;
+    let selectedDayIdx = null;
+
+    function haptic(type = "light") {
+      try {
+        if (tg && tg.HapticFeedback) {
+          if (type === "success") tg.HapticFeedback.notificationOccurred("success");
+          else tg.HapticFeedback.impactOccurred(type);
+        }
+      } catch (_) {}
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2000);
+    }
+
+    function showError(msg) {
+      const el = document.getElementById("errorBanner");
+      if (!msg) {
+        el.style.display = "none";
+        return;
+      }
+      el.textContent = msg;
+      el.style.display = "block";
+    }
+
+    async function apiFetch(path, options = {}) {
+      const headers = Object.assign(
+        { "Content-Type": "application/json", "X-Telegram-Init-Data": initData },
+        options.headers || {}
+      );
+      const res = await fetch(path, Object.assign({}, options, { headers }));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed");
+      return data;
+    }
+
+    function renderRing(pct) {
+      const circumference = 2 * Math.PI * 46;
+      const offset = circumference - (pct / 100) * circumference;
+      document.getElementById("ringFg").style.strokeDashoffset = offset;
+      document.getElementById("ringPct").textContent = `${pct}%`;
+    }
+
+    function renderDayDetail(day) {
+      const container = document.getElementById("dayDetail");
+      if (!day) {
+        container.innerHTML = "";
+        return;
+      }
+      const header = `
+        <div class="day-detail-head">
+          <span>${day.day_full} (${day.date})</span>
+          <span class="card-meta">${day.done} done · ${day.missed} missed</span>
+        </div>
+      `;
+      if (!day.tasks.length) {
+        container.innerHTML = header + `<div class="empty-state">No events scheduled for ${day.day_full}.</div>`;
+        return;
+      }
+      const rows = day.tasks.map(t => {
+        const dotClass = `dot-${t.status}`;
+        const doneActive = t.status === "done" ? "done-btn" : "";
+        const missActive = t.status === "missed" ? "miss-btn" : "";
+        return `
+          <div class="task-row">
+            <div class="status-dot ${dotClass}"></div>
+            <div class="task-meta">
+              <div class="task-title">${escapeHtml(t.title)}</div>
+              <div class="task-sub">${escapeHtml(t.time)}</div>
+            </div>
+            <div class="action-btns">
+              <button class="pill-btn ${doneActive}" onclick="setTaskStatus('${t.event_id}', 'done')" title="Mark done">✓</button>
+              <button class="pill-btn ${missActive}" onclick="setTaskStatus('${t.event_id}', 'missed')" title="Mark missed">✕</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+      container.innerHTML = header + rows;
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderDashboard(data) {
+      currentData = data;
+      showError("");
+
+      document.getElementById("weekLabel").textContent = data.week_label;
+      document.getElementById("weekTag").textContent =
+        weekOffset === 0 ? "This Week" : (weekOffset === -1 ? "Last Week" : (weekOffset === 1 ? "Next Week" : `${weekOffset > 0 ? "+" : ""}${weekOffset}w`));
+
+      const s = data.summary;
+      renderRing(s.completion_pct);
+      document.getElementById("motivationText").textContent = s.motivation;
+      document.getElementById("kpiDone").textContent = s.done;
+      document.getElementById("kpiMissed").textContent = s.missed;
+      document.getElementById("kpiUpcoming").textContent = s.upcoming;
+
+      // Unmarked past tasks
+      const unmarkedCard = document.getElementById("unmarkedCard");
+      const unmarkedList = document.getElementById("unmarkedList");
+      if (data.unmarked_past && data.unmarked_past.length > 0) {
+        unmarkedCard.style.display = "block";
+        document.getElementById("unmarkedCount").textContent = `${data.unmarked_past.length} to review`;
+        unmarkedList.innerHTML = data.unmarked_past.map(u => `
+          <div class="unmarked-item">
+            <div class="task-meta">
+              <div class="task-title">${escapeHtml(u.title)}</div>
+              <div class="task-sub">${u.day} · ${escapeHtml(u.time)}</div>
+            </div>
+            <div class="action-btns">
+              <button class="pill-btn done-btn" onclick="setTaskStatus('${u.event_id}', 'done')">✓</button>
+              <button class="pill-btn miss-btn" onclick="setTaskStatus('${u.event_id}', 'missed')">✕</button>
+            </div>
+          </div>
+        `).join("");
+      } else {
+        unmarkedCard.style.display = "none";
+      }
+
+      // Bar chart
+      const maxPerDay = Math.max(1, ...data.days.map(d => d.done + d.missed + d.unmarked + d.upcoming));
+      if (selectedDayIdx === null || selectedDayIdx >= data.days.length) {
+        const todayIdx = data.days.findIndex(d => d.is_today);
+        selectedDayIdx = todayIdx >= 0 ? todayIdx : 0;
+      }
+
+      const chartEl = document.getElementById("barChart");
+      chartEl.innerHTML = data.days.map((d, idx) => {
+        const doneH = (d.done / maxPerDay) * 100;
+        const missH = (d.missed / maxPerDay) * 100;
+        const unmH  = (d.unmarked / maxPerDay) * 100;
+        const upH   = (d.upcoming / maxPerDay) * 100;
+        const cls = [
+          "bar-col",
+          d.is_today ? "is-today" : "",
+          idx === selectedDayIdx ? "selected" : ""
+        ].join(" ");
+        return `
+          <div class="${cls}" onclick="selectDay(${idx})">
+            <div class="bar-stack">
+              ${doneH ? `<div class="seg seg-done" style="height:${doneH}%"></div>` : ""}
+              ${missH ? `<div class="seg seg-missed" style="height:${missH}%"></div>` : ""}
+              ${unmH  ? `<div class="seg seg-unmarked" style="height:${unmH}%"></div>` : ""}
+              ${upH   ? `<div class="seg seg-upcoming" style="height:${upH}%"></div>` : ""}
+            </div>
+            <div class="bar-day">${d.day}</div>
+          </div>
+        `;
+      }).join("");
+
+      renderDayDetail(data.days[selectedDayIdx]);
+
+      // Habits
+      const habitList = document.getElementById("habitList");
+      if (!data.habits || !data.habits.length) {
+        habitList.innerHTML = `<div class="empty-state">No habit rules yet! Tap <b>+ Add Habit</b> above (e.g. "Gym - 4 times a week").</div>`;
+      } else {
+        habitList.innerHTML = data.habits.map(h => `
+          <div class="habit-item">
+            <div class="habit-top">
+              <span>${escapeHtml(h.name)}</span>
+              <div class="habit-badges">
+                ${h.urgent ? `<span class="badge-urgent">Schedule today</span>` : ""}
+                <span>${h.completed}/${h.weekly_target}</span>
+                <span>${h.streak_emoji} ${h.streak}d</span>
+              </div>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width:${h.pct}%"></div>
+            </div>
+          </div>
+        `).join("");
+      }
+    }
+
+    window.selectDay = function(idx) {
+      haptic("light");
+      selectedDayIdx = idx;
+      if (currentData) renderDashboard(currentData);
+    };
+
+    window.setTaskStatus = async function(eventId, status) {
+      haptic("medium");
+      try {
+        await apiFetch("/api/task_status", {
+          method: "POST",
+          body: JSON.stringify({ event_id: eventId, status })
+        });
+        haptic("success");
+        showToast(status === "done" ? "Marked ✅ Done!" : "Marked ❌ Missed");
+        await loadWeek();
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    async function loadWeek() {
+      const root = document.getElementById("appRoot");
+      root.classList.add("loading-pulse");
+      try {
+        const data = await apiFetch(`/api/weekly_stats?week_offset=${weekOffset}`);
+        renderDashboard(data);
+      } catch (err) {
+        showError(err.message || "Open this dashboard inside Telegram to view your private calendar.");
+      } finally {
+        root.classList.remove("loading-pulse");
+      }
+    }
+
+    document.getElementById("prevWeek").addEventListener("click", () => {
+      haptic("light");
+      weekOffset -= 1;
+      selectedDayIdx = null;
+      loadWeek();
+    });
+
+    document.getElementById("nextWeek").addEventListener("click", () => {
+      haptic("light");
+      weekOffset += 1;
+      selectedDayIdx = null;
+      loadWeek();
+    });
+
+    document.getElementById("toggleHabitForm").addEventListener("click", () => {
+      haptic("light");
+      const form = document.getElementById("habitForm");
+      form.classList.toggle("open");
+      if (form.classList.contains("open")) {
+        document.getElementById("habitRuleInput").focus();
+      }
+    });
+
+    document.getElementById("habitForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("habitRuleInput");
+      const rule = input.value.trim();
+      if (!rule) return;
+      try {
+        await apiFetch("/api/habits", {
+          method: "POST",
+          body: JSON.stringify({ rule })
+        });
+        input.value = "";
+        document.getElementById("habitForm").classList.remove("open");
+        haptic("success");
+        showToast("Habit rule saved! 🎯");
+        await loadWeek();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    loadWeek();
+  </script>
+</body>
+</html>

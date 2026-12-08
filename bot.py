@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 import html as html_lib
 from datetime import datetime
 import pytz
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, WebAppInfo
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ContextTypes, filters
@@ -89,6 +89,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Hi " + NAME + "! I'm your personal productivity assistant.\n\n"
         "TASK & WEEKLY PLANNING\n"
+        "/dashboard     - Open Weekly Progress Mini App 📊\n"
         "/plan          - Add today's tasks\n"
         "/planweek      - Predict & confirm next week's schedule\n"
         "/review        - Evening task check-in\n"
@@ -1838,8 +1839,28 @@ async def cmd_removeroutine(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Couldn't find routine #{rid}. Use /routines to check.")
 
 
+# ── /dashboard (Telegram Mini App) ───────────────────────────────────────────
+async def cmd_dashboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    base = _get_public_base_url()
+    if not base:
+        await update.message.reply_text(
+            "The Weekly Dashboard Mini App needs a public HTTPS URL (`RAILWAY_PUBLIC_DOMAIN` or `PUBLIC_URL`). "
+            "Deploy on Railway with a public domain to open it right inside Telegram!"
+        )
+        return
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Open Weekly Dashboard", web_app=WebAppInfo(url=f"{base}/app"))]
+    ])
+    await update.message.reply_text(
+        f"Here is your weekly progress & habit dashboard, {NAME}:",
+        reply_markup=markup,
+    )
+
+
 # ── Flask Web Server for Siri ───────────────────────────────────────────────
 server = Flask(__name__)
+from webapp import webapp_bp
+server.register_blueprint(webapp_bp)
 
 @server.route("/")
 def health_check():
@@ -1948,6 +1969,7 @@ def run_flask():
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 BOT_COMMANDS = [
+    BotCommand("dashboard",     "Open Weekly Progress & Habit Mini App"),
     BotCommand("plan",          "Add today's tasks to Google Calendar"),
     BotCommand("planweek",      "Predict & confirm next week's schedule"),
     BotCommand("review",        "Evening task check-in"),
@@ -1981,6 +2003,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(_register_commands).build()
 
     app.add_handler(CommandHandler("start",         start))
+    app.add_handler(CommandHandler("dashboard",     cmd_dashboard))
     app.add_handler(CommandHandler("plan",          plan))
     app.add_handler(CommandHandler("planweek",      cmd_planweek))
     app.add_handler(CommandHandler("checkmail",     cmd_checkmail))
