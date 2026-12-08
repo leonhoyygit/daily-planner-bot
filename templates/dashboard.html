@@ -465,6 +465,66 @@
 
     .habit-del:active { transform: scale(0.9); }
 
+    .streak-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      white-space: nowrap;
+    }
+
+    .streak-pill.cold {
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+      border-color: var(--card-border);
+    }
+
+    .habit-subrow {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .week-dots {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+
+    .wdot {
+      width: 18px;
+      height: 18px;
+      border-radius: 6px;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--muted);
+    }
+
+    .wdot.done {
+      background: rgba(52, 211, 153, 0.22);
+      color: var(--accent);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+    }
+
+    .wdot.scheduled {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent-2);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .best-streak {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
     .progress-track {
       height: 8px;
       border-radius: 999px;
@@ -846,22 +906,38 @@
       if (!data.habits || !data.habits.length) {
         habitList.innerHTML = `<div class="empty-state">No habit rules yet! Tap <b>+ Add Habit</b> above (e.g. "Gym - 4 times a week").</div>`;
       } else {
-        habitList.innerHTML = data.habits.map(h => `
+        const dayLetters = ["M", "T", "W", "T", "F", "S", "S"];
+        habitList.innerHTML = data.habits.map(h => {
+          const wStreak = h.weekly_streak || 0;
+          const bestW   = h.best_weekly_streak || 0;
+          const wEmoji  = h.weekly_streak_emoji || "🌱";
+          const pillCls = wStreak > 0 ? "streak-pill" : "streak-pill cold";
+          const pillTxt = wStreak > 0 ? `${wEmoji} ${wStreak}w streak` : `${wEmoji} 0w streak`;
+          const bestTxt = bestW > 0 ? `Best: ${bestW}w` : "Hit target to start streak!";
+          const dotsHtml = (h.week_dots || []).map((st, idx) =>
+            `<span class="wdot ${st}">${dayLetters[idx]}</span>`
+          ).join("");
+          return `
           <div class="habit-item">
             <div class="habit-top">
               <span>${escapeHtml(h.name)}</span>
               <div class="habit-badges">
-                ${h.urgent ? `<span class="badge-urgent">Schedule today</span>` : ""}
+                ${h.urgent ? `<span class="badge-urgent">Today</span>` : ""}
                 <span>${h.completed}/${h.weekly_target}</span>
-                <span>${h.streak_emoji} ${h.streak}d</span>
+                <span class="${pillCls}">${pillTxt}</span>
                 <button class="habit-del" onclick="deleteHabit(${JSON.stringify(h.name).replace(/"/g, '&quot;')})" title="Remove habit">✕</button>
               </div>
             </div>
             <div class="progress-track">
               <div class="progress-fill" style="width:${h.pct}%"></div>
             </div>
+            <div class="habit-subrow">
+              <div class="week-dots">${dotsHtml}</div>
+              <span class="best-streak">${bestTxt}</span>
+            </div>
           </div>
-        `).join("");
+          `;
+        }).join("");
       }
     }
 

@@ -178,6 +178,28 @@ class TestHabitTracker(unittest.TestCase):
         self.assertIsNone(moved[1]["start_time"])
         self.assertEqual(mock_create.call_count, 2)
 
+    def test_get_weekly_streak_counts_consecutive_target_weeks(self):
+        gym = ht.add_habit("Gym - 3 times a week")
+        tz = pytz.timezone("Asia/Hong_Kong")
+        # Wed Dec 9 2026 (Current week: Mon Dec 7 - Sun Dec 13)
+        # Last week: Mon Nov 30 - Sun Dec 6 (3 ✅ sessions -> HIT)
+        # 2 weeks ago: Mon Nov 23 - Sun Nov 29 (3 ✅ sessions -> HIT)
+        # Current week: only 1 ✅ session so far (mid-week -> streak stays 2w!)
+        ref = tz.localize(datetime(2026, 12, 9, 10, 0))
+        history = [
+            {"summary": "✅ Gym Chest", "start": {"dateTime": "2026-11-23T19:00:00+08:00"}},
+            {"summary": "✅ Gym Back",  "start": {"dateTime": "2026-11-25T19:00:00+08:00"}},
+            {"summary": "✅ Gym Legs",  "start": {"dateTime": "2026-11-27T19:00:00+08:00"}},
+            {"summary": "✅ Gym Chest", "start": {"dateTime": "2026-11-30T19:00:00+08:00"}},
+            {"summary": "✅ Gym Back",  "start": {"dateTime": "2026-12-02T19:00:00+08:00"}},
+            {"summary": "✅ Gym Legs",  "start": {"dateTime": "2026-12-05T19:00:00+08:00"}},
+            {"summary": "✅ Gym Chest", "start": {"dateTime": "2026-12-07T19:00:00+08:00"}},
+        ]
+        ws = ht.get_weekly_streak(gym, history_events=history, timezone="Asia/Hong_Kong", reference_dt=ref)
+        self.assertEqual(ws["current_weeks"], 2)
+        self.assertEqual(ws["best_weeks"], 2)
+        self.assertEqual(ws["emoji"], "🔥")
+
 
 if __name__ == "__main__":
     unittest.main()

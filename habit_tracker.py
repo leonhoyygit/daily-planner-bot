@@ -31,7 +31,9 @@ __all__ = [
     "mark_habit",
     "get_habits_for_date",
     "get_streak",
+    "get_weekly_streak",
     "streak_emoji",
+    "weekly_streak_emoji",
     "get_weekly_summary",
     "get_monthly_progress",
     "check_month_complete",
@@ -306,6 +308,83 @@ def streak_emoji(streak: int) -> str:
     return "🌱"
 
 
+def weekly_streak_emoji(weeks: int) -> str:
+    if weeks >= 8: return "🏆"
+    if weeks >= 4: return "⚡"
+    if weeks >= 2: return "🔥"
+    if weeks >= 1: return "✨"
+    return "🌱"
+
+
+def get_weekly_streak(
+    habit: dict,
+    history_events: list[dict] | None = None,
+    timezone: str = "Asia/Tokyo",
+    max_weeks: int = 12,
+    reference_dt: datetime | None = None,
+) -> dict:
+    """
+    Compute consecutive Mon–Sun weeks where `habit` met its `weekly_target`
+    (counting both ✅ habit logs and ✅ matching Google Calendar events).
+    Rest days within a week do NOT break a weekly streak.
+
+    Returns {"current_weeks": int, "best_weeks": int, "emoji": str}.
+    """
+    tz  = pytz.timezone(timezone)
+    now = reference_dt.astimezone(tz) if reference_dt else datetime.now(tz)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    this_monday = today - timedelta(days=today.weekday())
+    target = max(1, int(habit.get("weekly_target", 7)))
+
+    # Collect all completed dates (YYYY-MM-DD) from habit logs + ✅ calendar events
+    completed_dates: set[str] = {
+        d for d, done in (habit.get("log") or {}).items() if done is True
+    }
+    for ev in (history_events or []):
+        raw_summary = (ev.get("summary") or "").strip()
+        if not raw_summary.startswith("✅"):
+            continue
+        if not event_matches_habit(raw_summary, habit):
+            continue
+        ev_date = _extract_event_date(ev, tz)
+        if ev_date:
+            completed_dates.add(ev_date)
+
+    # Evaluate each week from oldest -> current week
+    week_hits: list[bool] = []
+    for w_ago in range(max_weeks - 1, -1, -1):
+        wk_mon = this_monday - timedelta(weeks=w_ago)
+        wk_dates = {(wk_mon + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)}
+        done_in_wk = len(completed_dates & wk_dates)
+        week_hits.append(done_in_wk >= target)
+
+    # Best consecutive run across the window
+    best_weeks = 0
+    run = 0
+    for hit in week_hits:
+        if hit:
+            run += 1
+            best_weeks = max(best_weeks, run)
+        else:
+            run = 0
+
+    # Current streak: if current week already hit target, include it;
+    # otherwise start counting from last week so you don't lose your streak mid-week.
+    idx = len(week_hits) - 1
+    if not week_hits[idx]:
+        idx -= 1
+    current_weeks = 0
+    while idx >= 0 and week_hits[idx]:
+        current_weeks += 1
+        idx -= 1
+
+    return {
+        "current_weeks": current_weeks,
+        "best_weeks":    best_weeks,
+        "emoji":         weekly_streak_emoji(current_weeks),
+    }
+
+
 # ── Monthly progress & rewards ────────────────────────────────────────────────
 
 def get_monthly_progress(name: str, year: int | None = None, month: int | None = None, timezone: str = "Asia/Tokyo") -> dict:
@@ -539,6 +618,11 @@ def evaluate_weekly_habit_targets(
             "remaining_needed": remaining_needed,
             "unconfirmed_past": habit_unconfirmed,
             "urgent":           urgent,
+            "week_dots": [
+                "done" if d in completed_dates else ("scheduled" if d in scheduled_dates else "none")
+                for d in week_dates
+            ],
+            "_habit_row":       h,
         }
         habit_statuses.append(status)
 

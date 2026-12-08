@@ -31,7 +31,14 @@ from google_calendar import (
     mark_task_incomplete,
     strip_status_icons,
 )
-from habit_tracker import add_habit, evaluate_weekly_habit_targets, get_streak, remove_habit, streak_emoji
+from habit_tracker import (
+    add_habit,
+    evaluate_weekly_habit_targets,
+    get_streak,
+    get_weekly_streak,
+    remove_habit,
+    streak_emoji,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +104,7 @@ def compute_weekly_dashboard_data(
     timezone: str = "Asia/Tokyo",
     week_offset: int = 0,
     reference_dt: datetime | None = None,
+    history_events: list[dict] | None = None,
 ) -> dict:
     """
     Aggregate Mon-Sun calendar events into accomplished/missed/upcoming/unmarked stats
@@ -205,21 +213,32 @@ def compute_weekly_dashboard_data(
     # Evaluate habit targets for the target week (reference Sunday if past week)
     habit_ref = now if week_offset == 0 else sunday.replace(hour=23, minute=0)
     habit_report = evaluate_weekly_habit_targets(week_events, timezone, reference_dt=habit_ref)
+    streak_source = history_events if history_events is not None else week_events
     habits_out = []
     for h in habit_report.get("habits", []):
         s = get_streak(h["name"], timezone)
+        ws = get_weekly_streak(
+            h.get("_habit_row") or h,
+            history_events=streak_source,
+            timezone=timezone,
+            reference_dt=habit_ref,
+        )
         target = max(1, h["weekly_target"])
         pct = min(100, round((h["completed"] / target) * 100))
         habits_out.append({
-            "name":          h["name"],
-            "completed":     h["completed"],
-            "weekly_target": h["weekly_target"],
-            "scheduled":     h["scheduled"],
-            "duration_mins": h["duration_mins"],
-            "pct":           pct,
-            "streak":        s["current"],
-            "streak_emoji":  streak_emoji(s["current"]),
-            "urgent":        h["urgent"],
+            "name":                h["name"],
+            "completed":           h["completed"],
+            "weekly_target":       h["weekly_target"],
+            "scheduled":           h["scheduled"],
+            "duration_mins":       h["duration_mins"],
+            "pct":                 pct,
+            "streak":              s["current"],
+            "streak_emoji":        streak_emoji(s["current"]),
+            "weekly_streak":       ws["current_weeks"],
+            "best_weekly_streak":  ws["best_weeks"],
+            "weekly_streak_emoji": ws["emoji"],
+            "week_dots":           h.get("week_dots", ["none"] * 7),
+            "urgent":              h["urgent"],
         })
 
     # Motivation copy
@@ -283,11 +302,19 @@ def api_weekly_stats():
 
     try:
         events = get_events_in_range(monday, sunday_end, tz_name)
+        hist_start = monday - timedelta(weeks=11)
+        history_events = get_events_in_range(hist_start, sunday_end, tz_name)
     except Exception as e:
         logger.error("Mini App calendar fetch failed: %s", e)
         return jsonify({"error": f"Couldn't load Google Calendar: {e}"}), 500
 
-    data = compute_weekly_dashboard_data(events, tz_name, week_offset=week_offset, reference_dt=now)
+    data = compute_weekly_dashboard_data(
+        events,
+        tz_name,
+        week_offset=week_offset,
+        reference_dt=now,
+        history_events=history_events,
+    )
     return jsonify(data)
 
 
