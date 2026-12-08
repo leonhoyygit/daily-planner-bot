@@ -828,3 +828,124 @@ def rollover_events_to_tomorrow(events: list[dict], timezone: str = "Asia/Tokyo"
         })
 
     return moved
+
+
+def get_upcoming_events_summary(days_ahead: int = 14, timezone: str = "Asia/Tokyo") -> list[dict]:
+    """Return a compact list of upcoming calendar events (today -> +days_ahead) for NL/voice context."""
+    tz = pytz.timezone(timezone)
+    now = datetime.now(tz)
+    start_dt = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt   = (start_dt + timedelta(days=days_ahead)).replace(hour=23, minute=59, second=59, microsecond=0)
+    events   = get_events_in_range(start_dt, end_dt, timezone)
+
+    day_names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    out = []
+    for ev in events:
+        start = ev.get("start", {})
+        end   = ev.get("end", {})
+        if "dateTime" in start:
+            s_dt = datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+            e_dt = (
+                datetime.fromisoformat(end["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+                if "dateTime" in end
+                else s_dt + timedelta(hours=1)
+            )
+            date_str = s_dt.strftime("%Y-%m-%d")
+            day_name = day_names[s_dt.weekday()]
+            start_hm = s_dt.strftime("%H:%M")
+            end_hm   = e_dt.strftime("%H:%M")
+        elif "date" in start:
+            date_str = start["date"]
+            d = datetime.strptime(date_str, "%Y-%m-%d")
+            day_name = day_names[d.weekday()]
+            start_hm, end_hm = None, None
+        else:
+            continue
+
+        out.append({
+            "event_id":   ev.get("id", ""),
+            "title":      strip_status_icons(ev.get("summary", "Untitled")),
+            "raw_summary": ev.get("summary", "Untitled"),
+            "date":       date_str,
+            "day":        day_name,
+            "start_time": start_hm,
+            "end_time":   end_hm,
+        })
+    return out
+
+
+def reschedule_event(
+    event_id: str,
+    new_date: str | None = None,
+    new_start_time: str | None = None,
+    new_end_time: str | None = None,
+    new_title: str | None = None,
+    timezone: str = "Asia/Tokyo",
+) -> dict:
+    """
+    Update an existing Google Calendar event's date, time, and/or title.
+    Preserves original duration when new_start_time is given without new_end_time.
+    """
+    service = get_calendar_service()
+    tz      = pytz.timezone(timezone)
+    event   = service.events().get(calendarId="primary", eventId=event_id).execute()
+
+    old_start = event.get("start", {})
+    old_end   = event.get("end", {})
+
+    # Determine original date & duration
+    orig_duration = timedelta(hours=1)
+    if "dateTime" in old_start:
+        orig_s = datetime.fromisoformat(old_start["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        orig_date = orig_s.strftime("%Y-%m-%d")
+        orig_start_hm = orig_s.strftime("%H:%M")
+        if "dateTime" in old_end:
+            orig_e = datetime.fromisoformat(old_end["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+            if orig_e > orig_s:
+                orig_duration = orig_e - orig_s
+    else:
+        orig_date = old_start.get("date") or datetime.now(tz).strftime("%Y-%m-%d")
+        orig_start_hm = None
+
+    target_date = new_date or orig_date
+    target_start_hm = new_start_time if new_start_time is not None else orig_start_hm
+
+    if target_start_hm:
+        base = datetime.strptime(target_date, "%Y-%m-%d")
+        st = datetime.strptime(target_start_hm.strip(), "%H:%M")
+        s_dt = tz.localize(base.replace(hour=st.hour, minute=st.minute, second=0, microsecond=0))
+        if new_end_time:
+            et = datetime.strptime(new_end_time.strip(), "%H:%M")
+            e_dt = tz.localize(base.replace(hour=et.hour, minute=et.minute, second=0, microsecond=0))
+            if e_dt <= s_dt:
+                e_dt = s_dt + orig_duration
+        else:
+            e_dt = s_dt + orig_duration
+        event["start"] = {"dateTime": s_dt.isoformat(), "timeZone": timezone}
+        event["end"]   = {"dateTime": e_dt.isoformat(),   "timeZone": timezone}
+        final_start_hm = s_dt.strftime("%H:%M")
+        final_end_hm   = e_dt.strftime("%H:%M")
+    else:
+        base = datetime.strptime(target_date, "%Y-%m-%d")
+        end_date_str = (base + timedelta(days=1)).strftime("%Y-%m-%d")
+        event["start"] = {"date": target_date}
+        event["end"]   = {"date": end_date_str}
+        final_start_hm, final_end_hm = None, None
+
+    if new_title:
+        old_summary = event.get("summary", "")
+        prefix = ""
+        for p in ("✅ ", "❌ ", "🤖 ", "📧 ", "🎯 "):
+            if old_summary.startswith(p):
+                prefix = p
+                break
+        event["summary"] = prefix + new_title.strip()
+
+    updated = service.events().update(calendarId="primary", eventId=event_id, body=event).execute()
+    return {
+        "event_id":   updated.get("id", event_id),
+        "title":      strip_status_icons(updated.get("summary", "")),
+        "date":       target_date,
+        "start_time": final_start_hm,
+        "end_time":   final_end_hm,
+    }

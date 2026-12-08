@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import re
 import threading
 from flask import Flask, request
 from urllib.parse import quote, urlencode
@@ -21,6 +22,9 @@ from google_calendar import (
     delete_event_by_name, strip_status_icons,
     parse_time_range, parse_single_time,
     rollover_events_to_tomorrow,
+    get_upcoming_events_summary,
+    reschedule_event,
+    create_structured_event,
 )
 from scheduler import setup_scheduler
 from storage import save_tasks, load_tasks, update_task_status
@@ -32,6 +36,7 @@ from habit_tracker import (
     build_daily_habit_plan, schedule_habit_suggestion_item,
 )
 import db
+import ai_client
 from routine_predictor import (
     WEEKDAYS,
     generate_weekly_proposal,
@@ -193,9 +198,192 @@ async def plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["waiting_for_tasks"] = True
 
 
-# ── Receive tasks ─────────────────────────────────────────────────────────────
+# ── Receive tasks & Natural Language / Voice commands ─────────────────────────
+
+_NL_COMMAND_PATTERN = re.compile(
+    r"(\?$|"
+    r"\b(?:move|reschedule|shift|postpone|push back|delay|cancel|delete|remove|rename|change)\b|"
+    r"\b(?:what(?:'s| is| do i have)|when is|am i free|do i have|my schedule|busy)\b|"
+    r"\b(?:check (?:my )?(?:e?mail|gmail)|search (?:my )?(?:e?mail|gmail)|find (?:my )?(?:e?mail|gmail))\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_nl_command(text: str) -> bool:
+    """Detect conversational edit/reschedule/cancel/query messages vs. plain task lines."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    # Multi-line lists are usually classic /plan task lines unless they ask a question
+    if "\n" in stripped and not stripped.endswith("?"):
+        return False
+    return bool(_NL_COMMAND_PATTERN.search(stripped))
+
+
+async def _execute_nl_command(
+    update: Update,
+    text: str | None = None,
+    audio_bytes: bytes | None = None,
+    audio_mime: str = "audio/ogg",
+):
+    """Route a natural-language text message or Telegram voice note through Gemini."""
+    if not ai_client.is_ai_configured():
+        await update.message.reply_text(
+            "GEMINI_API_KEY isn't configured yet, so voice notes and smart schedule edits aren't active."
+        )
+        return
+
+    tz = get_timezone()
+    try:
+        upcoming = get_upcoming_events_summary(days_ahead=14, timezone=tz)
+    except Exception as e:
+        logger.error("Failed to fetch upcoming events for NL command: %s", e)
+        if "REAUTH_NEEDED" in str(e):
+            await update.message.reply_text("🚨 Google Calendar token needs re-authentication.")
+            return
+        upcoming = []
+
+    try:
+        parsed = ai_client.parse_schedule_command(
+            text=text,
+            audio_bytes=audio_bytes,
+            audio_mime=audio_mime,
+            upcoming_events=upcoming,
+            timezone=tz,
+        )
+    except Exception as e:
+        logger.error("NL/Voice command parsing failed: %s", e)
+        await update.message.reply_text(f"Sorry {NAME}, I couldn't understand that request.\nError: {e}")
+        return
+
+    transcript = parsed.get("transcript", "")
+    actions    = parsed.get("actions", [])
+    reply_text = parsed.get("reply", "")
+
+    header = f"🎙️ Heard: \"{transcript}\"\n\n" if audio_bytes and transcript else ""
+    results = []
+    gmail_question = None
+
+    for act in actions:
+        atype = (act.get("type") or "").lower()
+        try:
+            if atype == "add":
+                title = (act.get("title") or "").strip()
+                date_str = act.get("date")
+                if not title or not date_str:
+                    continue
+                st = act.get("start_time")
+                et = act.get("end_time")
+                create_structured_event(
+                    title=title,
+                    date_str=date_str,
+                    start_time=st,
+                    end_time=et,
+                    location=act.get("location"),
+                    description="Added via voice/natural language by Daily Planner Bot",
+                    timezone=tz,
+                    prefix="🤖 ",
+                )
+                results.append(f"➕ Added: {title} ({date_str}, {_format_time_slot(st, et)})")
+
+            elif atype == "reschedule":
+                eid = act.get("event_id")
+                if not eid:
+                    results.append(f"⚠️ Couldn't find '{act.get('title', 'that event')}' on your calendar to move.")
+                    continue
+                updated = reschedule_event(
+                    event_id=eid,
+                    new_date=act.get("date"),
+                    new_start_time=act.get("start_time"),
+                    new_end_time=act.get("end_time"),
+                    new_title=act.get("new_title"),
+                    timezone=tz,
+                )
+                t_str = _format_time_slot(updated.get("start_time"), updated.get("end_time"))
+                results.append(f"🔄 Moved: {updated['title']} → {updated['date']} ({t_str})")
+
+            elif atype == "delete":
+                eid = act.get("event_id")
+                if not eid:
+                    results.append(f"⚠️ Couldn't find '{act.get('title', 'that event')}' on your calendar to cancel.")
+                    continue
+                delete_event(eid)
+                results.append(f"🗑️ Cancelled: {act.get('title') or 'Event'}")
+
+            elif atype == "ask_gmail":
+                gmail_question = (act.get("question") or transcript or text or "").strip()
+
+            elif atype == "query":
+                if reply_text:
+                    results.append(reply_text)
+        except Exception as e:
+            logger.error("Failed executing NL action %s: %s", atype, e)
+            results.append(f"⚠️ Couldn't complete '{atype}': {e}")
+
+    if gmail_question:
+        if header:
+            await update.message.reply_text(header.strip())
+        try:
+            qa = search_and_answer_gmail(gmail_question, timezone=tz)
+            msg = f"🔎 Gmail Answer\n\n{qa['answer']}"
+            keyboard = []
+            for src in qa.get("sources", [])[:3]:
+                sender_short = src["sender"].split("<")[0].strip().strip('"') or src["sender"]
+                url = _make_gmail_button_url(
+                    thread_id=src.get("thread_id"),
+                    rfc822_id=src.get("rfc822_id"),
+                    fallback_url=src.get("gmail_url", "https://mail.google.com/mail/u/0/#inbox"),
+                )
+                label = f"📧 {sender_short}: {src['subject']}"
+                if len(label) > 48:
+                    label = label[:45] + "..."
+                keyboard.append([InlineKeyboardButton(label, url=url)])
+            await update.message.reply_text(
+                msg,
+                reply_markup=InlineKeyboardMarkup(keyboard) if keyboard else None,
+            )
+        except Exception as e:
+            await update.message.reply_text(f"Couldn't search Gmail right now.\nError: {e}")
+        return
+
+    if results:
+        await update.message.reply_text(header + "\n".join(results))
+    elif reply_text:
+        await update.message.reply_text(header + reply_text)
+    else:
+        await update.message.reply_text(header + "Done! Let me know if you need anything else.")
+
+
+async def receive_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle Telegram voice notes and audio messages natively via Gemini."""
+    voice = update.message.voice or update.message.audio
+    if not voice:
+        return
+    await update.message.reply_text("🎙️ Listening to your voice note...")
+    try:
+        tg_file = await voice.get_file()
+        data = await tg_file.download_as_bytearray()
+        mime = getattr(voice, "mime_type", None) or "audio/ogg"
+    except Exception as e:
+        logger.error("Failed downloading Telegram voice note: %s", e)
+        await update.message.reply_text("Couldn't download that voice note — please try again!")
+        return
+
+    await _execute_nl_command(update, audio_bytes=bytes(data), audio_mime=mime)
+
+
 async def receive_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    lines = [l.strip() for l in update.message.text.strip().split("\n") if l.strip()]
+    raw_text = (update.message.text or "").strip()
+    if not raw_text:
+        return
+
+    # Route conversational edits, reschedules, cancellations, and questions to Gemini
+    if ai_client.is_ai_configured() and _looks_like_nl_command(raw_text):
+        context.user_data["waiting_for_tasks"] = False
+        await _execute_nl_command(update, text=raw_text)
+        return
+
+    lines = [l.strip() for l in raw_text.split("\n") if l.strip()]
     if not lines:
         return
 
@@ -1798,6 +1986,7 @@ def main():
     app.add_handler(CommandHandler("weeklyhabits",  cmd_weeklyhabits))
     app.add_handler(CommandHandler("monthlyhabits", cmd_monthlyhabits))
     app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, receive_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tasks))
 
     setup_scheduler(app, YOUR_CHAT_ID, get_timezone())

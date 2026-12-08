@@ -404,3 +404,108 @@ Return ONLY valid JSON with this exact schema:
         if str(mid).strip()
     ][:3]
     return {"answer": answer, "source_message_ids": source_ids}
+
+
+# ── Natural Language & Voice Schedule Command Parser ──────────────────────────
+
+def parse_schedule_command(
+    text: str | None = None,
+    audio_bytes: bytes | None = None,
+    audio_mime: str = "audio/ogg",
+    upcoming_events: list[dict] | None = None,
+    timezone: str = "Asia/Tokyo",
+) -> dict:
+    """
+    Understand a natural-language text message OR Telegram voice note (.ogg)
+    and translate it into structured calendar / Gmail actions.
+
+    Supported action types:
+      - add:        {"type": "add", "title", "date", "start_time", "end_time", "location"}
+      - reschedule: {"type": "reschedule", "event_id", "title", "date", "start_time", "end_time", "new_title"}
+      - delete:     {"type": "delete", "event_id", "title"}
+      - query:      {"type": "query"}  (answer goes in top-level "reply")
+      - ask_gmail:  {"type": "ask_gmail", "question"}
+
+    Returns {"transcript": str, "actions": list[dict], "reply": str}.
+    """
+    from datetime import datetime
+    import pytz
+    from google.genai import types
+
+    tz = pytz.timezone(timezone)
+    now = datetime.now(tz)
+    now_str = now.strftime("%Y-%m-%d (%A) %H:%M")
+
+    compact_events = [
+        {
+            "event_id":   e.get("event_id", ""),
+            "date":       e.get("date", ""),
+            "day":        e.get("day", ""),
+            "start_time": e.get("start_time"),
+            "end_time":   e.get("end_time"),
+            "title":      e.get("title", ""),
+        }
+        for e in (upcoming_events or [])[:50]
+    ]
+
+    instruction = f"""You are a smart personal calendar & Gmail assistant. The user sent you a {'voice note' if audio_bytes else 'text message'}.
+Understand their intent and return structured actions to execute.
+
+Current local date & time: {now_str}
+Timezone: {timezone}
+
+User's upcoming Google Calendar events (next 14 days):
+{json.dumps(compact_events, indent=2)}
+
+{f'User text message: "{text}"' if text else 'Transcribe the attached voice note first, then extract the actions.'}
+
+Rules:
+1. Resolve relative dates accurately ("today", "tomorrow", "this Friday", "next Monday") relative to {now_str}.
+2. For `reschedule` or `delete`, match the exact `event_id` from the upcoming events list above.
+   - When rescheduling only the time (e.g. "move Playtime with Andrea to 8pm"), keep the event's existing `date` and leave `end_time` null so the original duration is preserved (unless the user gave an explicit end time).
+3. For `add`, provide `title`, `date` (YYYY-MM-DD), `start_time` (24h HH:MM or null for all-day), `end_time` (24h HH:MM or null for default 1h), and optional `location`.
+4. If the user is asking about their schedule (e.g. "What do I have Friday?", "Am I free tomorrow at 3pm?"), return `actions: [{{"type": "query"}}]` and put the clear, concise answer in `reply`.
+5. If the user is asking about their Gmail/emails (e.g. "Check my email for my flight", "Did Joyful World reply?"), return `actions: [{{"type": "ask_gmail", "question": "..."}}]`.
+6. A single message/voice note can contain MULTIPLE actions (e.g., cancel dentist AND add lunch).
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "transcript": "Exact text or transcription of the voice note",
+  "actions": [
+    {{
+      "type": "add | reschedule | delete | query | ask_gmail",
+      "event_id": "existing event_id for reschedule/delete, else null",
+      "title": "event title or null",
+      "new_title": "only if user wants to rename an event, else null",
+      "date": "YYYY-MM-DD or null",
+      "start_time": "HH:MM (24h) or null",
+      "end_time": "HH:MM (24h) or null",
+      "location": "location or null",
+      "question": "for ask_gmail only, else null"
+    }}
+  ],
+  "reply": "Short friendly reply or schedule answer"
+}}
+"""
+    contents = [instruction]
+    if audio_bytes:
+        contents.append(types.Part.from_bytes(data=audio_bytes, mime_type=audio_mime))
+
+    client = _get_client()
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+    )
+    result = _parse_json_response(response.text)
+    if not isinstance(result, dict):
+        raise ValueError("Unexpected non-dict JSON from parse_schedule_command")
+
+    return {
+        "transcript": (result.get("transcript") or text or "").strip(),
+        "actions":    result.get("actions") or [],
+        "reply":      (result.get("reply") or "").strip(),
+    }
