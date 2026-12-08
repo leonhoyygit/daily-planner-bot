@@ -273,7 +273,10 @@ Rules:
    - `receipts_notifications`: order receipts, bank/card alerts, login/security alerts, calendar confirmations.
 3. Write ONE concise, clear line per email (max 100 chars) in `summary` — include key dates, amounts, or action needed.
 4. Keep `sender` short and human-readable (e.g. "Cathay Pacific", "Alex Chen", "HSBC" instead of raw email headers).
-5. ALSO check if any legitimate email mentions an UPCOMING event (date >= {today_str}) with a concrete date (and time if given) — such as a meeting, appointment, flight, reservation, dinner, interview, webinar, or deadline. List those in `upcoming_events` so the bot can ask the user whether to add them to Google Calendar.
+5. ALSO extract EVERY upcoming date-bound event OR action deadline (date >= {today_str}) into `upcoming_events` so the bot can ask the user whether to add it to Google Calendar. This MUST include:
+   - Meetings, appointments, flights, reservations, classes, dinners, interviews, webinars
+   - Payment / fee / tuition / registration / application / RSVP deadlines (e.g. "Pay $970 registration fee by Dec 12, 2026" -> title "Pay $970 Joyful World registration fee", date "2026-12-12", start_time null).
+   If a `needs_action` item mentions any concrete future date, it MUST also appear in `upcoming_events`.
 
 Emails:
 {json.dumps(compact_emails, indent=2)}

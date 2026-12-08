@@ -180,6 +180,15 @@ def is_email_processed(message_id: str) -> bool:
         return row is not None
 
 
+def get_email_status(message_id: str) -> str | None:
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT status FROM processed_emails WHERE message_id = ?", (message_id,)
+        ).fetchone()
+        return row["status"] if row else None
+
+
 def mark_email_processed(
     message_id: str,
     status: str,

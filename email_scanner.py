@@ -49,8 +49,9 @@ STRONG_EVENT_KEYWORDS = re.compile(
 SOFT_EVENT_KEYWORDS = re.compile(
     r"\b("
     r"meeting|call|sync|catch up|dinner|lunch|coffee|breakfast|session|"
-    r"schedule|scheduled|deadline|due date|reminder|class|workshop|demo|"
-    r"conference|flight|booking|ticket|event|confirm"
+    r"schedule|scheduled|deadline|due date|due by|reminder|class|workshop|demo|"
+    r"conference|flight|booking|ticket|event|confirm|pay|payment|fee|tuition|"
+    r"registration|register|enroll|enrollment|invoice|submit"
     r")\b",
     re.IGNORECASE,
 )
@@ -328,7 +329,7 @@ def ignore_email_proposal(proposal_id: int) -> bool:
     if not prop or prop["status"] != "pending":
         return False
     db.update_email_proposal_status(proposal_id, "ignored")
-    db.mark_email_processed(prop["message_id"], "ignored")
+    db.mark_email_processed(prop["message_id"], "user_ignored")
     return True
 
 
@@ -445,8 +446,12 @@ def _create_proposals_from_summary_events(upcoming_events: list[dict], timezone:
             continue
 
         msg_id = (ev.get("message_id") or "").strip()
-        if msg_id and db.is_email_processed(msg_id):
-            continue
+        if msg_id:
+            existing_status = db.get_email_status(msg_id)
+            # Only skip if already added, explicitly ignored by the user, or already pending confirmation.
+            # Do NOT skip if an earlier background scan merely marked it 'filtered_out' or 'ignored'!
+            if existing_status in ("auto_added", "approved", "duplicate", "undone", "user_ignored", "pending"):
+                continue
 
         start_time = _valid_hhmm(ev.get("start_time"))
         end_time   = _valid_hhmm(ev.get("end_time"))

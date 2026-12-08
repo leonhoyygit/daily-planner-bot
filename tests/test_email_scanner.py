@@ -240,9 +240,39 @@ class TestEmailScanner(unittest.TestCase):
         self.assertEqual(prop["date"], "2099-05-10")
         self.assertIsNotNone(db.get_email_proposal(prop["proposal_id"]))
 
-        # Re-running should not ask again for ev_msg_1 since it is now marked processed
+        # Re-running should not ask again for ev_msg_1 since it is now marked pending
         digest2 = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
         self.assertEqual(len(digest2["event_proposals"]), 0)
+
+        # An email previously marked 'filtered_out' by an earlier auto-scan MUST still ask in summary!
+        db.mark_email_processed("ev_msg_fee", "filtered_out", subject="Registration Fee")
+        mock_fetch.return_value = {
+            "emails": [
+                {"id": "ev_msg_fee", "thread_id": "thr_fee", "sender": "Joyful World", "subject": "Registration Fee", "date": "Tue", "body": "Pay $970 by 2099-12-12"},
+            ],
+            "filtered": 0,
+        }
+        mock_summarize.return_value = {
+            "needs_action": [{"message_id": "ev_msg_fee", "sender": "Joyful World", "summary": "Pay $970 registration fee by 2099-12-12"}],
+            "fyi": [],
+            "receipts_notifications": [],
+            "upcoming_events": [
+                {
+                    "message_id": "ev_msg_fee",
+                    "title": "Pay $970 Joyful World registration fee",
+                    "date": "2099-12-12",
+                    "start_time": None,
+                    "end_time": None,
+                    "location": None,
+                    "sender": "Joyful World",
+                    "subject": "Registration Fee",
+                }
+            ],
+            "dropped_spam_or_marketing": 0,
+        }
+        digest3 = es.build_email_digest(hours=12, timezone="Asia/Hong_Kong")
+        self.assertEqual(len(digest3["event_proposals"]), 1)
+        self.assertEqual(digest3["event_proposals"][0]["title"], "Pay $970 Joyful World registration fee")
 
 
 if __name__ == "__main__":
