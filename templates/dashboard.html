@@ -448,6 +448,23 @@
       color: var(--danger);
     }
 
+    .habit-del {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      border: 1px solid var(--card-border);
+      background: rgba(251, 113, 133, 0.1);
+      color: var(--danger);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      margin-left: 4px;
+    }
+
+    .habit-del:active { transform: scale(0.9); }
+
     .progress-track {
       height: 8px;
       border-radius: 999px;
@@ -837,6 +854,7 @@
                 ${h.urgent ? `<span class="badge-urgent">Schedule today</span>` : ""}
                 <span>${h.completed}/${h.weekly_target}</span>
                 <span>${h.streak_emoji} ${h.streak}d</span>
+                <button class="habit-del" onclick="deleteHabit(${JSON.stringify(h.name).replace(/"/g, '&quot;')})" title="Remove habit">✕</button>
               </div>
             </div>
             <div class="progress-track">
@@ -862,6 +880,21 @@
         });
         haptic("success");
         showToast(status === "done" ? "Marked ✅ Done!" : "Marked ❌ Missed");
+        await loadWeek();
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    window.deleteHabit = async function(name) {
+      haptic("medium");
+      try {
+        await apiFetch("/api/habits", {
+          method: "DELETE",
+          body: JSON.stringify({ name })
+        });
+        haptic("success");
+        showToast(`Removed "${name}" 🗑️`);
         await loadWeek();
       } catch (err) {
         showError(err.message);

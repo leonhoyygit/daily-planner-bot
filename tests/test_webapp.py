@@ -103,6 +103,34 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(r_ok.status_code, 200)
         self.assertIn("summary", r_ok.get_json())
 
+        # POST + DELETE /api/habits round-trip
+        r_add = client.post(
+            "/api/habits",
+            headers={"X-Telegram-Init-Data": signed},
+            json={"rule": "Gym - 4 times a week"},
+        )
+        self.assertEqual(r_add.status_code, 200)
+        r_del = client.delete(
+            "/api/habits",
+            headers={"X-Telegram-Init-Data": signed},
+            json={"name": "Gym"},
+        )
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(ht.list_habits(), [])
+
+    def test_multiline_addhabit_splitting(self):
+        raw = (
+            "/addhabit Gym - 4 times a week\n"
+            "/addhabit Read book 3 times a week\n"
+            "/addhabit VoiceTube oral English practicing 30 mins 4 times a week"
+        )
+        lines = bot._split_habit_lines(raw)
+        self.assertEqual(lines, [
+            "Gym - 4 times a week",
+            "Read book 3 times a week",
+            "VoiceTube oral English practicing 30 mins 4 times a week",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

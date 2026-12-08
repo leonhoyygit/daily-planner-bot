@@ -598,21 +598,45 @@ async def cmd_siri_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ── /addhabit ─────────────────────────────────────────────────────────────────
+def _split_habit_lines(raw_text: str) -> list[str]:
+    """
+    Split a single or multi-line /addhabit message into individual habit rule strings.
+    Handles pasting multiple lines with or without repeated '/addhabit' prefixes.
+    """
+    lines = []
+    for line in (raw_text or "").splitlines():
+        cleaned = re.sub(r"^/addhabit(?:@\w+)?\s*", "", line.strip(), flags=re.IGNORECASE).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return lines
+
+
 async def cmd_addhabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
+    habit_lines = _split_habit_lines(update.message.text or "")
+    if not habit_lines:
         await update.message.reply_text(
-            "Usage: /addhabit <habit rule>\n\n"
+            "Usage: /addhabit <habit rule>\n"
+            "(You can also paste multiple lines at once!)\n\n"
             "Examples:\n"
             "/addhabit Gym - 4 times a week\n"
-            "/addhabit Read book 3 times a week\n"
-            "/addhabit VoiceTube oral English practicing 30 mins 4 times a week\n"
-            "/addhabit Gym | 4x/week | 60m | evening\n\n"
+            "Read book 3 times a week\n"
+            "VoiceTube oral English practicing 30 mins 4 times a week\n\n"
             "Re-run /addhabit with the same name to update its target or duration!"
         )
         return
-    raw = " ".join(context.args)
-    saved = add_habit(raw, update_if_exists=True)
-    if saved:
+
+    saved_list = []
+    for raw in habit_lines:
+        saved = add_habit(raw, update_if_exists=True)
+        if saved:
+            saved_list.append(saved)
+
+    if not saved_list:
+        await update.message.reply_text("Couldn't save those habit rules, " + NAME + ".")
+        return
+
+    if len(saved_list) == 1:
+        saved = saved_list[0]
         win_note = f" • {saved['preferred_window']}" if saved.get("preferred_window", "any") != "any" else ""
         kw_note  = ", ".join(saved.get("keywords", [])[:4])
         await update.message.reply_text(
@@ -625,7 +649,12 @@ async def cmd_addhabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Want a monthly reward? /setreward {saved['name']} | your reward"
         )
     else:
-        await update.message.reply_text("Couldn't save that habit rule, " + NAME + ".")
+        lines = [f"🎯 Saved {len(saved_list)} habit rules, {NAME}!\n"]
+        for s in saved_list:
+            win_note = f" • {s['preferred_window']}" if s.get("preferred_window", "any") != "any" else ""
+            lines.append(f"• {s['name']} — {s['weekly_target']}x/wk • {s['duration_mins']}m{win_note}")
+        lines.append("\nRun /habitplan or /dashboard anytime to see your progress!")
+        await update.message.reply_text("\n".join(lines))
 
 
 # ── /setreward ────────────────────────────────────────────────────────────────
@@ -653,14 +682,38 @@ async def cmd_setreward(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── /removehabit ──────────────────────────────────────────────────────────────
 async def cmd_removehabit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Usage: /removehabit <habit name>")
+    habits = list_habits()
+    if not habits:
+        await update.message.reply_text(f"No habits to remove, {NAME}!")
         return
-    name = " ".join(context.args)
-    if remove_habit(name):
-        await update.message.reply_text("Done, " + NAME + ". Habit '" + name + "' removed.")
-    else:
-        await update.message.reply_text("Couldn't find habit '" + name + "'.")
+
+    if context.args:
+        query_name = " ".join(context.args).strip()
+        if remove_habit(query_name):
+            await update.message.reply_text("🗑️ Done, " + NAME + ". Habit '" + query_name + "' removed.")
+            return
+        # Fallback: case-insensitive partial match if unambiguous
+        q_lower = query_name.lower()
+        matches = [h for h in habits if q_lower in h["name"].lower()]
+        if len(matches) == 1:
+            remove_habit(matches[0]["name"])
+            await update.message.reply_text("🗑️ Done, " + NAME + ". Habit '" + matches[0]["name"] + "' removed.")
+            return
+
+    # Show tap-to-delete inline buttons
+    context.user_data["remove_habits"] = [h["name"] for h in habits]
+    keyboard = []
+    for i, h in enumerate(habits):
+        label = f"🗑️ {h['name']} ({h.get('weekly_target', 7)}x/wk)"
+        if len(label) > 58:
+            label = label[:55] + "..."
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"rmhab_{i}")])
+    keyboard.append([InlineKeyboardButton("Cancel", callback_data="rmhab_cancel")])
+
+    await update.message.reply_text(
+        f"Tap a habit to remove it, {NAME}:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
 
 
 # ── /habits ───────────────────────────────────────────────────────────────────
@@ -941,6 +994,21 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data == "rollover_skip":
         context.user_data["rollover_events"] = []
         await query.edit_message_reply_markup(reply_markup=None)
+
+    elif query.data.startswith("rmhab_"):
+        if query.data == "rmhab_cancel":
+            context.user_data["remove_habits"] = []
+            await query.edit_message_text("Habit removal cancelled.")
+            return
+        idx = int(query.data.replace("rmhab_", ""))
+        names = context.user_data.get("remove_habits", [])
+        if not names or idx >= len(names):
+            await query.edit_message_text("Session expired. Run /removehabit again.")
+            return
+        target_name = names[idx]
+        remove_habit(target_name)
+        context.user_data["remove_habits"] = []
+        await query.edit_message_text(f"🗑️ Removed habit: {target_name}")
 
     elif query.data.startswith("delete_"):
         if query.data == "delete_cancel":

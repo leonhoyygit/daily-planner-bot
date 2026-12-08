@@ -31,7 +31,7 @@ from google_calendar import (
     mark_task_incomplete,
     strip_status_icons,
 )
-from habit_tracker import add_habit, evaluate_weekly_habit_targets, get_streak, streak_emoji
+from habit_tracker import add_habit, evaluate_weekly_habit_targets, get_streak, remove_habit, streak_emoji
 
 logger = logging.getLogger(__name__)
 
@@ -334,3 +334,19 @@ def api_add_habit():
     if not saved:
         return jsonify({"error": "Could not save habit"}), 400
     return jsonify({"ok": True, "habit": saved})
+
+
+@webapp_bp.route("/api/habits", methods=["DELETE"])
+def api_delete_habit():
+    auth_err = _require_auth()
+    if auth_err:
+        return auth_err
+
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "Missing habit name"}), 400
+
+    if not remove_habit(name):
+        return jsonify({"error": f"Habit '{name}' not found"}), 404
+    return jsonify({"ok": True, "removed": name})
