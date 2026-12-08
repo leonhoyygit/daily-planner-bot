@@ -757,3 +757,74 @@ def find_free_slots(
         (f"{s_m // 60:02d}:{s_m % 60:02d}", f"{e_m // 60:02d}:{e_m % 60:02d}")
         for s_m, e_m in candidates[:5]
     ]
+
+
+def rollover_events_to_tomorrow(events: list[dict], timezone: str = "Asia/Tokyo") -> list[dict]:
+    """
+    Reschedule a list of unfinished Google Calendar events onto tomorrow's calendar.
+    - Timed events preserve their original duration and are placed into tomorrow's open free slots.
+    - All-day events (or timed events when tomorrow has no open slot) are added as all-day events tomorrow.
+    - Skips events that already have a similar event on tomorrow's calendar.
+    """
+    tz = pytz.timezone(timezone)
+    tomorrow = (datetime.now(tz) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+    day_end = tomorrow.replace(hour=23, minute=59, second=59, microsecond=0)
+
+    tomorrow_events = get_events_in_range(tomorrow, day_end, timezone)
+    reserved_slots: list[tuple[str, str]] = []
+    moved: list[dict] = []
+
+    for ev in events:
+        title = strip_status_icons(ev.get("summary", ""))
+        if not title:
+            continue
+
+        # Skip if tomorrow already has a matching event
+        norm_title = title.lower()
+        already_there = any(
+            norm_title == strip_status_icons(te.get("summary", "")).lower()
+            or norm_title in strip_status_icons(te.get("summary", "")).lower()
+            for te in tomorrow_events
+        )
+        if already_there:
+            continue
+
+        start = ev.get("start", {})
+        end   = ev.get("end", {})
+        start_hm, end_hm = None, None
+
+        if "dateTime" in start and "dateTime" in end:
+            s_dt = datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+            e_dt = datetime.fromisoformat(end["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+            dur_mins = max(15, min(240, int((e_dt - s_dt).total_seconds() // 60)))
+            slots = find_free_slots(
+                date_str=tomorrow_str,
+                duration_mins=dur_mins,
+                timezone=timezone,
+                existing_events=tomorrow_events,
+                reserved_slots=reserved_slots,
+            )
+            if slots:
+                start_hm, end_hm = slots[0]
+                reserved_slots.append((start_hm, end_hm))
+
+        event_id, html_link = create_structured_event(
+            title=title,
+            date_str=tomorrow_str,
+            start_time=start_hm,
+            end_time=end_hm,
+            description="Rolled over from previous day by Daily Planner Bot",
+            timezone=timezone,
+            prefix="🤖 ",
+        )
+        moved.append({
+            "event_id":   event_id,
+            "html_link":  html_link,
+            "title":      title,
+            "date":       tomorrow_str,
+            "start_time": start_hm,
+            "end_time":   end_hm,
+        })
+
+    return moved

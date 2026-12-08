@@ -574,3 +574,105 @@ def build_email_digest(hours: int = 24, timezone: str = "Asia/Tokyo", max_messag
         "event_proposals": [],
         "raw_emails":      emails,
     }
+
+
+# ── Gmail Q&A Search (/askmail) ───────────────────────────────────────────────
+
+_QUERY_STOPWORDS = {
+    "what", "when", "where", "who", "why", "how", "which", "is", "are", "was", "were",
+    "do", "does", "did", "can", "could", "would", "should", "the", "a", "an", "my", "me",
+    "i", "you", "your", "about", "from", "to", "for", "of", "in", "on", "at", "with",
+    "find", "check", "tell", "show", "give", "get", "any", "email", "emails", "mail",
+    "gmail", "message", "messages", "inbox", "say", "said", "there", "have", "has",
+}
+
+
+def build_gmail_search_query(question: str) -> str:
+    """Turn a natural-language question into a clean Gmail search query."""
+    words = re.findall(r"[A-Za-z0-9@._-]+", question)
+    keywords = [w for w in words if w.lower() not in _QUERY_STOPWORDS and len(w) >= 2]
+    if not keywords:
+        return question.strip()
+    # Keep top 6 distinctive terms so Gmail search stays focused without over-constraining
+    return " ".join(keywords[:6])
+
+
+def search_and_answer_gmail(
+    question: str,
+    timezone: str = "Asia/Tokyo",
+    max_results: int = 8,
+) -> dict:
+    """
+    Search Gmail for emails relevant to `question`, ask Gemini to answer concisely,
+    and return the answer plus direct source email metadata for Gmail app deep-links.
+
+    Returns:
+      {
+        "query": str,
+        "matched_count": int,
+        "answer": str,
+        "sources": [{"id", "thread_id", "rfc822_id", "gmail_url", "sender", "subject", "date"}],
+      }
+    """
+    if not ai_client.is_ai_configured():
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    service = get_gmail_service()
+    query = build_gmail_search_query(question)
+
+    res = service.users().messages().list(
+        userId="me",
+        q=f"{query} -in:spam -in:trash",
+        maxResults=max_results,
+    ).execute()
+    msg_metas = res.get("messages", []) or []
+
+    # If the full keyword query was too narrow, retry with OR across top terms
+    if not msg_metas and " " in query:
+        or_query = " OR ".join(query.split()[:4])
+        res = service.users().messages().list(
+            userId="me",
+            q=f"({or_query}) -in:spam -in:trash",
+            maxResults=max_results,
+        ).execute()
+        msg_metas = res.get("messages", []) or []
+
+    if not msg_metas:
+        return {
+            "query":         query,
+            "matched_count": 0,
+            "answer":        f"I couldn't find any emails matching '{query}'.",
+            "sources":       [],
+        }
+
+    emails = []
+    for meta in msg_metas:
+        msg = service.users().messages().get(userId="me", id=meta["id"], format="full").execute()
+        payload = msg.get("payload", {})
+        headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
+        body_text, _ = extract_email_content(payload)
+        thread_id = msg.get("threadId") or meta["id"]
+        rfc822_id = (headers.get("message-id") or "").strip().strip("<>")
+        emails.append({
+            "id":        meta["id"],
+            "thread_id": thread_id,
+            "rfc822_id": rfc822_id,
+            "gmail_url": f"https://mail.google.com/mail/u/0/#all/{thread_id}",
+            "sender":    headers.get("from", "Unknown Sender"),
+            "subject":   headers.get("subject", "(No Subject)"),
+            "date":      headers.get("date", ""),
+            "body":      (body_text or msg.get("snippet", ""))[:2000],
+        })
+
+    qa = ai_client.answer_email_question(question, emails, timezone=timezone)
+    by_id = {e["id"]: e for e in emails}
+    sources = [by_id[mid] for mid in qa.get("source_message_ids", []) if mid in by_id]
+    if not sources and emails:
+        sources = emails[:2]
+
+    return {
+        "query":         query,
+        "matched_count": len(emails),
+        "answer":        qa["answer"],
+        "sources":       sources,
+    }

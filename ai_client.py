@@ -343,3 +343,64 @@ Return ONLY valid JSON with this exact schema:
         "upcoming_events":           clean_events,
         "dropped_spam_or_marketing": int(result.get("dropped_spam_or_marketing", 0) or 0),
     }
+
+
+# ── Gmail Q&A (/askmail) ──────────────────────────────────────────────────────
+
+def answer_email_question(question: str, emails: list[dict], timezone: str = "Asia/Tokyo") -> dict:
+    """
+    Answer a user's natural-language question using the top matching Gmail messages.
+
+    Returns:
+      {
+        "answer": str,
+        "source_message_ids": [str, ...]
+      }
+    """
+    from datetime import datetime
+    import pytz
+
+    today_str = datetime.now(pytz.timezone(timezone)).strftime("%Y-%m-%d")
+
+    compact = [
+        {
+            "message_id": e.get("id", ""),
+            "sender":     (e.get("sender") or "Unknown")[:100],
+            "subject":    (e.get("subject") or "(No Subject)")[:150],
+            "date":       (e.get("date") or "")[:60],
+            "body":       (e.get("body") or "")[:1500],
+        }
+        for e in emails[:8]
+    ]
+
+    prompt = f"""You are a helpful personal assistant answering the user's question based ONLY on the provided Gmail messages.
+
+User timezone: {timezone}
+Today's date: {today_str}
+User question: "{question}"
+
+Matching emails:
+{json.dumps(compact, indent=2)}
+
+Rules:
+1. Give a direct, concise, accurate answer (2-5 short lines max) with exact dates, times, amounts, booking/reference numbers, or addresses if present.
+2. If the emails do NOT contain the answer, clearly say you couldn't find it in the matching emails.
+3. List ONLY the `message_id`(s) of the email(s) you actually used to answer in `source_message_ids` (up to 3 most relevant).
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "answer": "Concise direct answer",
+  "source_message_ids": ["msg_id_1"]
+}}
+"""
+    result = _generate_json(prompt)
+    if not isinstance(result, dict):
+        raise ValueError("Unexpected non-dict JSON from Gemini answer_email_question")
+
+    answer = (result.get("answer") or "I couldn't find an answer in those emails.").strip()
+    source_ids = [
+        str(mid).strip()
+        for mid in (result.get("source_message_ids") or [])
+        if str(mid).strip()
+    ][:3]
+    return {"answer": answer, "source_message_ids": source_ids}

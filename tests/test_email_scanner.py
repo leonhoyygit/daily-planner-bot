@@ -274,6 +274,43 @@ class TestEmailScanner(unittest.TestCase):
         self.assertEqual(len(digest3["event_proposals"]), 1)
         self.assertEqual(digest3["event_proposals"][0]["title"], "Pay $970 Joyful World registration fee")
 
+    @patch("email_scanner.ai_client.is_ai_configured", return_value=True)
+    @patch("email_scanner.ai_client.answer_email_question")
+    @patch("email_scanner.get_gmail_service")
+    def test_search_and_answer_gmail(self, mock_gmail, mock_answer, mock_ai_cfg):
+        self.assertEqual(
+            es.build_gmail_search_query("What is my Cathay booking reference?"),
+            "Cathay booking reference",
+        )
+
+        svc = MagicMock()
+        svc.users().messages().list().execute.return_value = {"messages": [{"id": "m_cx"}]}
+        svc.users().messages().get.return_value.execute.return_value = {
+            "id": "m_cx",
+            "threadId": "thr_cx",
+            "payload": {
+                "headers": [
+                    {"name": "Subject", "value": "Cathay Pacific eTicket"},
+                    {"name": "From", "value": "Cathay Pacific <noreply@cathay.com>"},
+                    {"name": "Date", "value": "Tue, 8 Dec 2026 10:00:00 +0800"},
+                    {"name": "Message-ID", "value": "<cx123@cathay.com>"},
+                ],
+                "mimeType": "text/plain",
+                "body": {"data": _b64("Booking reference: ABC123. Flight CX504.")},
+            },
+        }
+        mock_gmail.return_value = svc
+        mock_answer.return_value = {
+            "answer": "Your Cathay Pacific booking reference is ABC123 (Flight CX504).",
+            "source_message_ids": ["m_cx"],
+        }
+
+        res = es.search_and_answer_gmail("What is my Cathay booking reference?", "Asia/Hong_Kong")
+        self.assertIn("ABC123", res["answer"])
+        self.assertEqual(len(res["sources"]), 1)
+        self.assertEqual(res["sources"][0]["rfc822_id"], "cx123@cathay.com")
+        self.assertEqual(res["sources"][0]["thread_id"], "thr_cx")
+
 
 if __name__ == "__main__":
     unittest.main()

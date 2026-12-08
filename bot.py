@@ -20,6 +20,7 @@ from google_calendar import (
     resolve_timezone, TIMEZONE_DISPLAY, delete_event,
     delete_event_by_name, strip_status_icons,
     parse_time_range, parse_single_time,
+    rollover_events_to_tomorrow,
 )
 from scheduler import setup_scheduler
 from storage import save_tasks, load_tasks, update_task_status
@@ -42,6 +43,7 @@ from email_scanner import (
     ignore_email_proposal,
     undo_auto_added_event,
     build_email_digest,
+    search_and_answer_gmail,
 )
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -91,7 +93,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/addroutine    - Add a recurring routine anchor\n"
         "/removeroutine - Remove a routine by ID\n"
         "/checkmail     - Scan Gmail for calendar events now\n"
-        "/mailsummary   - Summarize recent Gmail (e.g. /mailsummary 3d)\n\n"
+        "/mailsummary   - Summarize recent Gmail (e.g. /mailsummary 3d)\n"
+        "/askmail       - Ask a question across your Gmail\n\n"
         "HABIT COMMANDS\n"
         "/addhabit      - Add a habit rule (e.g. Gym - 4 times a week)\n"
         "/habitplan     - Check weekly habit targets & schedule free slots\n"
@@ -690,7 +693,47 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg += f"\n\nGood effort, {NAME}. Tomorrow is a new chance!"
         
         context.user_data["review_events"] = []
-        await query.edit_message_text(msg)
+        if pending_tasks:
+            context.user_data["rollover_events"] = pending_tasks
+            rollover_markup = InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        f"➡️ Move {len(pending_tasks)} unfinished to tomorrow",
+                        callback_data="rollover_tomorrow",
+                    )
+                ],
+                [InlineKeyboardButton("Done", callback_data="rollover_skip")],
+            ])
+            await query.edit_message_text(msg, reply_markup=rollover_markup)
+        else:
+            context.user_data["rollover_events"] = []
+            await query.edit_message_text(msg)
+
+    elif query.data == "rollover_tomorrow":
+        pending = context.user_data.get("rollover_events", [])
+        context.user_data["rollover_events"] = []
+        if not pending:
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+        try:
+            moved = rollover_events_to_tomorrow(pending, get_timezone())
+            if moved:
+                lines = [f"➡️ Rolled over {len(moved)} task(s) to tomorrow ({moved[0]['date']}):\n"]
+                for m in moved:
+                    t_str = _format_time_slot(m.get("start_time"), m.get("end_time"))
+                    lines.append(f"• {t_str} — {m['title']}")
+                await query.edit_message_reply_markup(reply_markup=None)
+                await query.message.reply_text("\n".join(lines))
+            else:
+                await query.edit_message_reply_markup(reply_markup=None)
+                await query.message.reply_text("Those tasks are already on tomorrow's calendar!")
+        except Exception as e:
+            logger.error("Task rollover failed: %s", e)
+            await query.message.reply_text(f"Couldn't move tasks to tomorrow.\nError: {e}")
+
+    elif query.data == "rollover_skip":
+        context.user_data["rollover_events"] = []
+        await query.edit_message_reply_markup(reply_markup=None)
 
     elif query.data.startswith("delete_"):
         if query.data == "delete_cancel":
@@ -1401,6 +1444,56 @@ async def cmd_mailsummary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_email_summary(context.application, update.effective_chat.id, hours=hours, label=None, silent_if_empty=False)
 
 
+# ── Gmail Q&A (/askmail) ──────────────────────────────────────────────────────
+
+async def cmd_askmail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: /askmail <your question>\n\n"
+            "Examples:\n"
+            "/askmail What is my Cathay booking reference?\n"
+            "/askmail What did Joyful World say about registration fee?\n"
+            "/askmail When is my next dentist appointment?"
+        )
+        return
+
+    question = " ".join(context.args).strip()
+    await update.message.reply_text(f"Searching your Gmail for: \"{question}\"...")
+
+    try:
+        result = search_and_answer_gmail(question, timezone=get_timezone())
+    except Exception as e:
+        logger.error("Gmail Q&A failed: %s", e)
+        if "REAUTH_NEEDED" in str(e):
+            await update.message.reply_text(
+                "🚨 **Gmail Access Needs Re-Authorization**\n\n"
+                "Please re-authenticate locally once and update `GOOGLE_TOKEN_B64` on Railway.",
+                parse_mode="Markdown",
+            )
+        else:
+            await update.message.reply_text(f"Couldn't search Gmail right now.\nError: {e}")
+        return
+
+    msg = f"🔎 Gmail Answer\n\n{result['answer']}"
+    keyboard = []
+    for src in result.get("sources", [])[:3]:
+        sender_short = src["sender"].split("<")[0].strip().strip('"') or src["sender"]
+        url = _make_gmail_button_url(
+            thread_id=src.get("thread_id"),
+            rfc822_id=src.get("rfc822_id"),
+            fallback_url=src.get("gmail_url", "https://mail.google.com/mail/u/0/#inbox"),
+        )
+        label = f"📧 {sender_short}: {src['subject']}"
+        if len(label) > 48:
+            label = label[:45] + "..."
+        keyboard.append([InlineKeyboardButton(label, url=url)])
+
+    if keyboard:
+        await update.message.reply_text(msg, reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update.message.reply_text(msg)
+
+
 async def send_email_summary(
     app,
     chat_id: int,
@@ -1654,6 +1747,7 @@ BOT_COMMANDS = [
     BotCommand("review",        "Evening task check-in"),
     BotCommand("delete",        "Delete a calendar event"),
     BotCommand("mailsummary",   "Summarize recent Gmail (e.g. /mailsummary 3d)"),
+    BotCommand("askmail",       "Ask a question across your Gmail"),
     BotCommand("checkmail",     "Scan Gmail for calendar events now"),
     BotCommand("routines",      "View saved weekly routines"),
     BotCommand("addroutine",    "Add a recurring routine anchor"),
@@ -1685,6 +1779,7 @@ def main():
     app.add_handler(CommandHandler("planweek",      cmd_planweek))
     app.add_handler(CommandHandler("checkmail",     cmd_checkmail))
     app.add_handler(CommandHandler("mailsummary",   cmd_mailsummary))
+    app.add_handler(CommandHandler("askmail",       cmd_askmail))
     app.add_handler(CommandHandler("routines",      cmd_routines))
     app.add_handler(CommandHandler("addroutine",    cmd_addroutine))
     app.add_handler(CommandHandler("removeroutine", cmd_removeroutine))

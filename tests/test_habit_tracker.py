@@ -153,6 +153,31 @@ class TestHabitTracker(unittest.TestCase):
         mock_create.assert_called_once()
         self.assertEqual(db.get_habit_suggestion(sid)["status"], "completed")
 
+    @patch("google_calendar.create_structured_event", return_value=("evt_roll_1", "https://cal/r1"))
+    @patch("google_calendar.get_events_in_range", return_value=[])
+    def test_rollover_events_to_tomorrow(self, mock_range, mock_create):
+        unfinished = [
+            {
+                "id": "old1",
+                "summary": "❌ Review Q4 report",
+                "start": {"dateTime": "2026-12-08T14:00:00+08:00"},
+                "end": {"dateTime": "2026-12-08T15:30:00+08:00"},
+            },
+            {
+                "id": "old2",
+                "summary": "🤖 Buy milk",
+                "start": {"date": "2026-12-08"},
+                "end": {"date": "2026-12-09"},
+            },
+        ]
+        moved = gc.rollover_events_to_tomorrow(unfinished, "Asia/Hong_Kong")
+        self.assertEqual(len(moved), 2)
+        self.assertEqual(moved[0]["title"], "Review Q4 report")
+        self.assertIsNotNone(moved[0]["start_time"])
+        self.assertEqual(moved[1]["title"], "Buy milk")
+        self.assertIsNone(moved[1]["start_time"])
+        self.assertEqual(mock_create.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
